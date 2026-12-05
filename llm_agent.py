@@ -33,10 +33,31 @@ import llm
 ROOT = llm.ROOT
 AGENTS_DIR = os.path.join(ROOT, ".claude", "agents")
 MAX_TURNS = 80
+# Первый обрыв посреди вызова инструмента доходит до модели как ошибка JSON,
+# и она может сменить подход. Второй обрыв подряд значит, что лимита вывода
+# мало: дальше история только растёт, и каждый шаг упирается в тот же лимит.
+MAX_CUT_TURNS = 2
 READ_LIMIT = 2000           # строк за одно чтение
 OUTPUT_LIMIT = 30000        # символов вывода инструмента
+READ_CHARS = 100000  # символов за одно чтение Read (около 25k токенов, как у Read в Claude Code)
 HTTP_TIMEOUT = 600
-RETRIES = 4
+# Повторы на 429/5xx/обрыве при известном LLM_AGENT_TIMEOUT ограничены не
+# числом, а временем: процесс агента
+# убивает вызывающий драйвер (run_claude и др.) по своему таймауту, и сон,
+# который до этого момента не кончится, только превратит понятный конверт
+# «rate limit»/«service unavailable» в безликий таймаут.
+RETRY_MAX = 12              # жёсткий предел попыток на один запрос — страховка
+RETRY_STEP_CAP = 120        # самая длинная одиночная пауза отступа
+RETRY_AFTER_CAP = 300       # больше этого Retry-After не слушаем
+RETRY_RESERVE = 360         # за столько секунд до убийства новый сон не начинаем: нужен запас на сам повтор
+                            # (у короткого таймаута — не больше его половины)
+STARTED = time.time()       # примерно старт процесса — с него идут часы вызывающего
+# Без LLM_AGENT_TIMEOUT таймаут вызывающего неизвестен: его ставит только
+# run_claude, а llm.run_agent и прочие драйверы — нет, и среди них есть
+# короткие (`llm.py test` — 180 с, morph_rename — 300 с) и длинные (до 3600 с).
+# Тогда повторы прежние: столько попыток, пауза не длиннее LEGACY_SLEEP_CAP.
+LEGACY_RETRIES = 4
+LEGACY_SLEEP_CAP = 60
 
 HARNESS = """
 
@@ -50,7 +71,7 @@ HARNESS = """
 
 TOOL_SPECS = {
     "Read": ("Прочитать текстовый файл. Возвращает строки с номерами. Для длинного "
-             "файла читай частями через offset/limit.",
+             "файла приходит частями: в конце ответа сказано, с какого offset читать дальше.",
              {"file_path": ("string", "путь к файлу"),
               "offset": ("integer", "номер первой строки, с 1"),
               "limit": ("integer", "сколько строк прочитать")}, ["file_path"]),
@@ -77,11 +98,31 @@ TOOL_SPECS = {
 
 
 class ApiError(Exception):
-    pass
+    subtype = "error"           # поле subtype конверта
 
 
 class FatalApiError(ApiError):
     """Повтором не лечится: неверный ключ, имя модели, сам запрос."""
+
+
+class AuthApiError(FatalApiError):
+    """Ключ, доступ или оплата: прогон правильно остановить."""
+    subtype = "authentication_error"
+
+
+class MaxTurnsError(FatalApiError):
+    """Агент не уложился в MAX_TURNS шагов."""
+    subtype = "error_max_turns"     # так называет этот исход claude CLI
+
+
+class TruncatedError(FatalApiError):
+    """Ответ модели обрезан лимитом вывода."""
+    subtype = "error_max_output"
+
+
+class RefusalError(FatalApiError):
+    """Модель или модерация провайдера отказались отвечать."""
+    subtype = "refusal"
 
 
 # --------------------------------------------------------------------------
@@ -150,10 +191,27 @@ def tool_read(a):
     chunk = lines[start - 1:start - 1 + limit]
     if not chunk:
         return "(пусто: в файле %d строк)" % len(lines)
-    out = "\n".join("%6d\t%s" % (n, ln) for n, ln in enumerate(chunk, start))
-    if start - 1 + limit < len(lines):
-        out += "\n… [показаны строки %d-%d из %d]" % (start, start + len(chunk) - 1, len(lines))
-    return clip(out)
+    # режем по границам строк: не больше READ_CHARS символов, но хотя бы одна строка
+    parts, used, last = [], 0, start - 1
+    for n, ln in enumerate(chunk, start):
+        row = "%6d\t%s" % (n, ln)
+        cost = len(row) + (1 if parts else 0)
+        if parts and used + cost > READ_CHARS:
+            break
+        if not parts and len(row) > READ_CHARS:
+            # одна строка длиннее бюджета: отдаём её начало и говорим об этом
+            parts.append(row[:READ_CHARS] + "\n… [строка %d обрезана: показано %d из %d символов]"
+                         % (n, READ_CHARS, len(row)))
+            last = n
+            break
+        parts.append(row)
+        used += cost
+        last = n
+    out = "\n".join(parts)
+    if last < len(lines):
+        out += "\n… [показаны строки %d-%d из %d; продолжи Read с offset=%d]" % (
+            start, last, len(lines), last + 1)
+    return out
 
 
 def tool_write(a):
@@ -235,6 +293,15 @@ TOOLS = {"Read": tool_read, "Write": tool_write, "Edit": tool_edit,
          "Bash": tool_bash, "Grep": tool_grep, "Glob": tool_glob}
 
 
+def args_parse(raw_args):
+    """True, если аргументы вызова — целый JSON-объект."""
+    # Правило то же, что в run_tool: пусто — это {}, не объект — сломано.
+    try:
+        return isinstance(json.loads(raw_args or "{}"), dict)
+    except ValueError:
+        return False
+
+
 def run_tool(name, raw_args, allowed):
     if name not in allowed:
         return "ОШИБКА: инструмент %s этому агенту недоступен" % name
@@ -256,15 +323,39 @@ def run_tool(name, raw_args, allowed):
 # API
 # --------------------------------------------------------------------------
 
+def retry_deadline():
+    """Момент, после которого новый сон перед повтором начинать нельзя.
+
+    LLM_AGENT_TIMEOUT ставит run_claude — это его таймаут на весь процесс.
+    Нет переменной или в ней не конечное положительное число — None: срок
+    неизвестен, chat() повторяет по-старому (LEGACY_RETRIES попыток).
+    """
+    try:
+        limit = float(os.environ.get("LLM_AGENT_TIMEOUT") or "")
+    except ValueError:
+        return None
+    if not 0 < limit < float("inf"):       # заодно отсекает nan
+        return None
+    # Короткому таймауту — запас в половину: иначе ни одного повтора.
+    return STARTED + limit - min(RETRY_RESERVE, limit / 2)
+
+
 def chat(p, key, body):
-    """Один запрос /chat/completions с повторами на перегрузке и обрыве."""
+    """Один запрос /chat/completions с повторами на перегрузке и обрыве.
+
+    Повторы идут, пока следующий сон успевает кончиться до retry_deadline(),
+    но не больше RETRY_MAX попыток; без срока — прежние LEGACY_RETRIES попыток.
+    Таймаут самого urlopen не урезаем: зависание стало бы конвертом «network»,
+    которого драйвер ждёт бесконечно.
+    """
+    deadline = retry_deadline()
     url = p["base_url"].rstrip("/") + "/chat/completions"
     data = json.dumps(body).encode("utf-8")
     headers = {"Content-Type": "application/json", "User-Agent": "claude-translator-tool"}
     if key:
         headers["Authorization"] = "Bearer " + key
     last = ""
-    for attempt in range(RETRIES):
+    for attempt in range(RETRY_MAX):
         try:
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
@@ -273,18 +364,39 @@ def chat(p, key, body):
             detail = exc.read().decode("utf-8", errors="replace")[:500]
             if exc.code == 429:
                 last = "rate limit (HTTP 429): %s" % detail
-            elif exc.code >= 500:
+            elif exc.code in (408, 425) or exc.code >= 500:
+                # 408/425 — временные, как и 5xx; формулировку ловят NETWORK_PATTERNS
                 last = "service unavailable (HTTP %d): %s" % (exc.code, detail)
             else:
-                # 400/401/403/404 повтором не лечатся: ключ, модель или запрос.
+                # 400/401/403/404/409 повтором не лечатся: ключ, модель или запрос.
+                # Литерал authentication_error ловят AUTH-шаблоны драйверов.
+                auth = "authentication_error: HTTP %d от %s: %s" % (exc.code, url, detail)
+                if exc.code in (401, 402):
+                    raise AuthApiError(auth)
+                if exc.code == 403:
+                    low = detail.lower()
+                    if "moderation" in low or "flagged" in low:
+                        # 403 модерации (OpenRouter): ключ в порядке, отказ по тексту.
+                        raise RefusalError("отказ модерации провайдера: HTTP 403: " + detail[:200])
+                    raise AuthApiError(auth)
                 raise FatalApiError("HTTP %d от %s: %s" % (exc.code, url, detail))
             wait = exc.headers.get("Retry-After") if exc.headers else None
-            delay = float(wait) if wait and wait.replace(".", "", 1).isdigit() else 5 * 2 ** attempt
+            if wait and wait.replace(".", "", 1).isdigit():
+                delay = min(float(wait), RETRY_AFTER_CAP)
+            else:
+                delay = min(5 * 2 ** attempt, RETRY_STEP_CAP)
         except (urllib.error.URLError, OSError, ValueError) as exc:
             last = "network error: %s" % exc
-            delay = 5 * 2 ** attempt
-        if attempt < RETRIES - 1:
-            time.sleep(min(delay, 60))
+            delay = min(5 * 2 ** attempt, RETRY_STEP_CAP)
+        # Сон, который не успеет кончиться до убийства процесса, бесполезен:
+        # лучше сразу отдать драйверу понятную ошибку.
+        if deadline is None:
+            if attempt >= LEGACY_RETRIES - 1:
+                break
+            delay = min(delay, LEGACY_SLEEP_CAP)
+        elif attempt == RETRY_MAX - 1 or time.time() + delay > deadline:
+            break
+        time.sleep(delay)
     raise ApiError(last)
 
 
@@ -295,7 +407,7 @@ def run(prompt, agent, model, p, usage):
     if system or tool_names:
         messages.append({"role": "system", "content": (system + HARNESS).strip()})
     messages.append({"role": "user", "content": prompt})
-    cost, turns = None, 0
+    cost, turns, cut_turns = None, 0, 0
 
     while turns < MAX_TURNS:
         turns += 1
@@ -318,11 +430,34 @@ def run(prompt, agent, model, p, usage):
             raise ApiError("пустой ответ провайдера: %s" % json.dumps(reply)[:300])
         msg = choices[0].get("message") or {}
         calls = msg.get("tool_calls") or []
+        fr = choices[0].get("finish_reason")
+        # До проверки вызовов: вызовы, оборванные фильтром, не исполняем.
+        # Текст модели в сообщение не берём — драйверы ищут в нём шаблоны.
+        if fr in ("content_filter", "safety", "refusal"):
+            raise RefusalError("модель отказалась отвечать (finish_reason=%s)" % fr)
         if not calls:
-            if choices[0].get("finish_reason") == "length":
-                raise ApiError("ответ обрезан по длине: у модели не хватило лимита вывода "
-                               "(подними его через extra_body в .llm.json)")
+            if fr == "length":
+                raise TruncatedError("ответ обрезан по длине: у модели не хватило лимита вывода "
+                                     "(подними его через extra_body в .llm.json)")
+            refusal = msg.get("refusal")
+            if isinstance(refusal, str) and refusal.strip():
+                raise RefusalError("модель отказалась отвечать (refusal)")
             return (msg.get("content") or "").strip(), cost, turns
+
+        # Обрыв по длине посреди вызова инструмента. Первый пропускаем: целые
+        # вызовы исполнятся, оборванный вернёт модели ошибку JSON, и у неё есть
+        # шанс сменить подход. Второй подряд — лимита вывода не хватает, и цикл
+        # без этой проверки крутился бы до MAX_TURNS на растущей истории.
+        if fr == "length" and not all(
+                args_parse((c.get("function") or {}).get("arguments")) for c in calls):
+            cut_turns += 1
+            if cut_turns >= MAX_CUT_TURNS:
+                raise TruncatedError("ответ обрезан по длине %d раз подряд посреди вызова "
+                                     "инструмента: у модели не хватает лимита вывода "
+                                     "(подними max_tokens или max_completion_tokens через "
+                                     "extra_body в .llm.json)" % cut_turns)
+        else:
+            cut_turns = 0
 
         # Сообщение ассистента возвращается провайдеру как есть: в нём могут
         # быть поля, без которых он не свяжет ответы инструментов с вызовами.
@@ -337,7 +472,7 @@ def run(prompt, agent, model, p, usage):
             result = run_tool(fn.get("name", ""), fn.get("arguments"), tool_names)
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                              "content": result})
-    raise ApiError("агент не закончил за %d шагов" % MAX_TURNS)
+    raise MaxTurnsError("агент не закончил за %d шагов" % MAX_TURNS)
 
 
 def main():
@@ -367,8 +502,10 @@ def main():
         text, cost, turns = run(args.prompt, args.agent, args.model, p, usage)
         envelope.update(result=text, total_cost_usd=cost, num_turns=turns)
     except ApiError as exc:
-        envelope.update(is_error=True, subtype="error", result=str(exc),
-                        fatal=isinstance(exc, FatalApiError))
+        envelope.update(is_error=True, subtype=getattr(exc, "subtype", "error"),
+                        result=str(exc), fatal=isinstance(exc, FatalApiError))
+        if isinstance(exc, AuthApiError):
+            envelope["auth"] = True
     envelope["duration_ms"] = int((time.time() - started) * 1000)
 
     if args.output_format == "json":

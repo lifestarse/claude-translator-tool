@@ -33,9 +33,13 @@
 
 Ключи в репозиторий не попадают: они читаются из переменной окружения профиля
 или из файла `.env` (он в .gitignore). В `.llm.json` лежит только выбор.
+
+Агенты через claude CLI запускаются без MCP-серверов и навыков (skills)
+оператора; TRANSLATOR_CLAUDE_FULL_CONFIG=1 — запускать с полной настройкой, как раньше.
 """
 
 import argparse
+import functools
 import getpass
 import json
 import os
@@ -200,6 +204,40 @@ def find_claude():
         "Профили OpenAI-совместимых провайдеров работают без него: python llm.py list")
 
 
+@functools.lru_cache(maxsize=None)
+def cli_isolation_flags(claude):
+    """Флаги, отсекающие от агента MCP-серверы и навыки (skills) оператора.
+    Берутся только те, что знает установленный claude (иначе он падает на
+    незнакомом ключе). TRANSLATOR_CLAUDE_FULL_CONFIG=1 — запускать как раньше."""
+    if os.environ.get("TRANSLATOR_CLAUDE_FULL_CONFIG") == "1":
+        return ()
+    # Один вызов `claude --help` на процесс (кэш по пути к claude). Любая
+    # неудача проверки — флагов нет, claude запускается ровно как раньше.
+    try:
+        out = subprocess.run([claude, "--help"], capture_output=True, timeout=60,
+                             encoding="utf-8", errors="replace").stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    flags = []
+    # --strict-mcp-config без --mcp-config означает ноль MCP-серверов: свой
+    # JSON не передаём, экранировать нечего. Если администратор задал
+    # корпоративный managed-mcp.json, флаг не ставим — не спорим с ним.
+    managed = ["/etc/claude-code/managed-mcp.json",
+               "/Library/Application Support/ClaudeCode/managed-mcp.json",
+               r"C:\Program Files\ClaudeCode\managed-mcp.json"]
+    if "--strict-mcp-config" in out and not any(os.path.exists(m) for m in managed):
+        flags.append("--strict-mcp-config")
+    # Навыки и слэш-команды оператора агенту не нужны: промпт начинается
+    # с «Файл задания:», а не с «/», так что его прочтение не меняется.
+    if "--disable-slash-commands" in out:
+        flags.append("--disable-slash-commands")
+    # Сознательно не ставим --setting-sources: окружение и настройки входа
+    # пользователя должны доходить до агента (это отдельный разбор). И не
+    # ставим --tools: при --agent инструменты уже ограничены списком tools:
+    # из описания агента.
+    return tuple(flags)
+
+
 def agent_cmd(prompt, agent=None, model="sonnet", p=None, effort=None):
     """Команда запуска одного агента — та же форма вывода при любом провайдере:
     JSON-конверт с полями result, is_error, usage, total_cost_usd."""
@@ -216,6 +254,10 @@ def agent_cmd(prompt, agent=None, model="sonnet", p=None, effort=None):
     cmd = head + ["-p", prompt]
     if agent:
         cmd += ["--agent", agent]
+    # Только для claude CLI (llm_agent.py таких ключей не знает). Ставятся
+    # и без agent: стартовая проверка agent_cmd('проверка') прогревает кэш.
+    if p["kind"] == "cli":
+        cmd += list(cli_isolation_flags(head[0]))
     # Уровень effort понимает только claude CLI.
     if effort and p["kind"] == "cli":
         cmd += ["--effort", effort]
@@ -248,11 +290,59 @@ def agent_tools(agent):
     return []
 
 
+def agent_model(agent, default="sonnet"):
+    """Модель агента из строки `model:` его описания; нет файла или строки — default.
+
+    Модель берётся из frontmatter агента потому, что agent_cmd всегда ставит
+    --model, и без этого его 'sonnet' по умолчанию перебил бы frontmatter."""
+    path = os.path.join(ROOT, ".claude", "agents", agent + ".md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            head = f.read().split("\n---", 1)[0]
+    except OSError:
+        return default
+    for line in head.splitlines():
+        if line.startswith("model:"):
+            return line[len("model:"):].strip() or default
+    return default
+
+
+def log_usage(stdout, tag, path, agent=None):
+    """Дописать в jsonl (path) учёт одного вызова агента из его JSON-конверта —
+    те же поля, что в termfix_usage.jsonl. Никогда не бросает исключений;
+    возвращает разобранный конверт ({} — не разобрался); сбой записи журнала
+    на возвращаемое значение не влияет."""
+    try:
+        data = json.loads(stdout or "")
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    try:
+        u = data.get("usage") or {}
+        # Одна короткая запись в режиме 'a' (O_APPEND): несколько слотов
+        # пишут в один файл без перемешивания строк.
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"tag": tag, "agent": agent,
+                "in": u.get("input_tokens", 0),
+                "cache_write": u.get("cache_creation_input_tokens", 0),
+                "cache_read": u.get("cache_read_input_tokens", 0),
+                "out": u.get("output_tokens", 0),
+                "usd": data.get("total_cost_usd")}, ensure_ascii=False) + "\n")
+    except (ValueError, OSError, AttributeError, TypeError):
+        pass
+    return data
+
+
 def agent_env(p=None):
-    """Окружение для процесса агента. Подписка — без изменений."""
+    """Окружение для процесса агента. Подписка — без изменений, кроме
+    отключения коннекторов claude.ai (как и у всех профилей claude CLI)."""
     p = p or provider()
     env = os.environ.copy()
     env["TRANSLATOR_LLM"] = p["name"]
+    # Вторая защита (к --strict-mcp-config) от MCP-коннекторов claude.ai.
+    if p["kind"] == "cli" and os.environ.get("TRANSLATOR_CLAUDE_FULL_CONFIG") != "1":
+        env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
     if p["name"] == "subscription":
         return env
     key = api_key(p)

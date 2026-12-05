@@ -31,6 +31,7 @@ from common import (
     ru_path,
     save_json,
     split_paragraphs,
+    term_note,
     translation_stats,
     validate_translation,
     write_text,
@@ -142,8 +143,9 @@ def build_user_message(source, chapter_terms, problems=None):
             bits = ["%s = %s" % (t["cn"], t["ru"])]
             if t.get("gender"):
                 bits.append(t["gender"])
-            if t.get("description"):
-                bits.append(t["description"])
+            note = term_note(t)
+            if note:
+                bits.append(note)
             lines.append("- " + " | ".join(bits))
         parts.append("\n".join(lines))
 
@@ -200,6 +202,43 @@ def call_model(client, anthropic, model, system_prompt, user_text, effort):
     return text, message.usage
 
 
+class TransientApiError(Exception):
+    """Лимит, перегрузка или сеть не прошли за TRANSIENT_BUDGET секунд ожидания."""
+
+
+TRANSIENT_BUDGET = 1800     # секунд сна на главу, потом глава откладывается
+TRANSIENT_STEP_CAP = 300    # самая длинная одиночная пауза
+
+
+def call_with_backoff(client, anthropic, model, system_prompt, user_text, effort, idx):
+    """call_model с ожиданием временных сбоев API (429, 408, 5xx/529, сеть).
+
+    Прочие ошибки статуса (4xx) пробрасывает как есть. Когда сон исчерпал бы
+    бюджет, бросает TransientApiError: глава не брак, а отложена.
+    """
+    slept, n = 0, 0
+    while True:
+        try:
+            return call_model(client, anthropic, model, system_prompt, user_text, effort)
+        except anthropic.APIConnectionError:      # включает APITimeoutError
+            reason = "сеть недоступна"
+        except anthropic.APIStatusError as exc:
+            # RateLimitError — подкласс APIStatusError, поэтому проверяем его первым
+            if isinstance(exc, anthropic.RateLimitError):
+                reason = "лимит API (429)"
+            elif exc.status_code == 408 or exc.status_code >= 500:
+                reason = "API %s" % exc.status_code
+            else:
+                raise
+        delay = min(30 * 2 ** n, TRANSIENT_STEP_CAP)
+        if slept + delay > TRANSIENT_BUDGET:
+            raise TransientApiError(reason)
+        n += 1
+        slept += delay
+        log("    гл.%04d: временный сбой API (%s), жду %d с" % (idx, reason, delay))
+        time.sleep(delay)
+
+
 def usage_cost(model, usage):
     rates = PRICING.get(model)
     if not rates:
@@ -227,23 +266,20 @@ def translate_chapter(idx, client, anthropic, model, system_prompt, curated, aut
     terms = relevant_terms(curated, source) + relevant_terms(auto, source, limit=40)
     problems, cost, last_text = None, 0.0, ""
 
+    # Попытка расходуется только на браке проверки: временный сбой API ждётся
+    # внутри call_with_backoff и повторяет ту же попытку с теми же problems.
     for attempt in range(1, attempts + 1):
         user_text = build_user_message(source, terms, problems)
         try:
-            text, usage = call_model(client, anthropic, model, system_prompt, user_text, effort)
-        except anthropic.RateLimitError:
-            time.sleep(20 * attempt)
-            continue
+            text, usage = call_with_backoff(client, anthropic, model, system_prompt,
+                                            user_text, effort, idx)
+        except TransientApiError as exc:
+            # Не брак: глава подхватится следующим запуском без --retry-failed.
+            info = translation_stats(source, last_text) if last_text else {}
+            info.update(problems=["временный сбой API: %s" % exc], cost=round(cost, 4))
+            return idx, "retry", info
         except anthropic.APIStatusError as exc:
-            if exc.status_code >= 500 and attempt < attempts:
-                time.sleep(5 * attempt)
-                continue
             return idx, "fail", {"problems": ["API %s: %s" % (exc.status_code, exc.message)], "cost": cost}
-        except anthropic.APIConnectionError:
-            if attempt < attempts:
-                time.sleep(5 * attempt)
-                continue
-            return idx, "fail", {"problems": ["сеть недоступна"], "cost": cost}
         except RuntimeError as exc:
             return idx, "fail", {"problems": [str(exc)], "cost": cost}
 
@@ -359,19 +395,27 @@ def main():
 
     # First chapter alone: writes the prompt cache and surfaces auth/model
     # errors before N threads hit the same wall.
-    ok_count = fail_count = 0
+    ok_count = fail_count = deferred_count = 0
     session_cost = 0.0
     t0 = time.time()
 
     def record(idx, status, info):
-        nonlocal ok_count, fail_count, session_cost
+        nonlocal ok_count, fail_count, deferred_count, session_cost
         with _state_lock:
-            state["chapters"][str(idx)] = dict(info, status=status)
+            stored = status
+            if status == "retry":
+                # Отложенная глава не снимает прежнюю пометку брака: её видит человек.
+                prev = state["chapters"].get(str(idx)) or {}
+                if prev.get("status") == "fail":
+                    stored = "fail"
+            state["chapters"][str(idx)] = dict(info, status=stored)
             session_cost += info.get("cost", 0.0)
             state["total_cost"] = round(state.get("total_cost", 0.0) + info.get("cost", 0.0), 4)
             save_json(STATE_FILE, state)
         if status == "ok":
             ok_count += 1
+        elif status == "retry":
+            deferred_count += 1
         else:
             fail_count += 1
 
@@ -380,12 +424,18 @@ def main():
         head, client, anthropic, args.model, system_prompt, curated, auto, args.effort, args.attempts
     )
     record(idx, status, info)
-    log("[%s] гл.%04d  %s" % ("ok" if status == "ok" else "БРАК", idx,
+    head_mark = {"ok": "ok", "retry": "ОТЛОЖЕНО"}.get(status, "БРАК")
+    log("[%s] гл.%04d  %s" % (head_mark, idx,
         "%.2fx, %d/%d абз., $%.4f" % (info.get("char_ratio", 0), info.get("ru_paras", 0),
                                        info.get("src_paras", 0), info.get("cost", 0))
         if status == "ok" else "; ".join(info.get("problems", []))))
 
-    if status != "ok" and not args.only:
+    if status == "retry" and not args.only:
+        # Пускать N потоков в тот же троттлинг бессмысленно, но это не брак.
+        log("")
+        log("[!] API не отвечает/лимит — глава НЕ забракована, повторится при следующем запуске")
+        raise SystemExit(1)
+    if status not in ("ok", "retry") and not args.only:
         log("")
         log("[!] Первая же глава забракована. Останавливаюсь, чтобы не жечь токены.")
         log("    Разберись с причиной выше, потом запускай снова.")
@@ -405,25 +455,31 @@ def main():
                 idx, status, info = fut.result()
                 record(idx, status, info)
                 done += 1
-                if status != "ok":
+                if status == "retry":
+                    log("[ОТЛОЖЕНО] гл.%04d: %s" % (idx, "; ".join(info.get("problems", []))))
+                elif status != "ok":
                     log("[БРАК] гл.%04d: %s" % (idx, "; ".join(info.get("problems", []))))
                 if done % 10 == 0 or done == len(targets):
                     rate = done / max(time.time() - t0, 1e-6)
                     eta = (len(targets) - done) / max(rate, 1e-6)
-                    log("    [%d/%d] ok=%d брак=%d | $%.2f | осталось ~%dм"
-                        % (done, len(targets), ok_count, fail_count, session_cost, eta // 60))
+                    log("    [%d/%d] ok=%d брак=%d отложено=%d | $%.2f | осталось ~%dм"
+                        % (done, len(targets), ok_count, fail_count, deferred_count,
+                           session_cost, eta // 60))
 
     log("")
     log("=== ИТОГ ===")
     log("Переведено и прошло проверку: %d" % ok_count)
     log("Забраковано:                  %d" % fail_count)
+    if deferred_count:
+        log("Отложено (временный сбой API): %d — подхватятся следующим запуском без --retry-failed"
+            % deferred_count)
     log("Потрачено за запуск:          $%.2f" % session_cost)
     log("Потрачено всего:              $%.2f" % state.get("total_cost", 0.0))
     if ok_count:
         log("Средняя цена главы:           $%.4f" % (session_cost / ok_count))
     if fail_count:
         log("Забракованные перечислены в %s (status=fail). Повтор: --retry-failed" % STATE_FILE)
-    raise SystemExit(0 if fail_count == 0 else 1)
+    raise SystemExit(0 if fail_count == 0 and deferred_count == 0 else 1)
 
 
 if __name__ == "__main__":
