@@ -39,6 +39,11 @@ GFX_DIR = os.path.join(ROOT, "gfx")
 SNAP = os.path.join(ROOT, "fixes", "unify_snapshot")
 PLAN = os.path.join(ROOT, "fixes", "unify_plan.json")
 BATCH = 30
+# Шаблон с якорем (^ $ \A \Z \z), lookaround, inline-флагом или именованной группой может
+# вести себя в склеенном через \n тексте главы иначе, чем внутри одного абзаца, — такому
+# шаблону предфильтр по главе не положен. Правило нарочно широкое: ловит и [^x], и \$,
+# но это стоит только скорости, не правильности.
+_CONTEXT_RE = re.compile(r'[\^$]|\\[AZz]|\(\?(?!:)')
 
 HEADER = """# Единые термины: пакет {tag:03d}
 
@@ -62,33 +67,50 @@ def terms():
     return out
 
 
-def accepted():
-    out = []
+def _chapters(only=None):
+    """Принятые главы: (номер, абзацы оригинала, абзацы перевода).
+
+    Глава проходит, если перевод есть, маркеров в нём не больше, чем в оригинале, и число
+    абзацев совпадает. only — множество номеров: другие главы не читаются вовсе.
+    Каждый файл читается один раз."""
     for f in sorted(os.listdir(CHAPTERS_DIR)):
         if not (f.startswith("chapter_") and f.endswith(".txt")):
             continue
         n = int(f[8:-4])
-        if os.path.exists(ru_path(n)):
-            ru = split_paragraphs(read_text(ru_path(n)))
-            if marker_count(ru) <= marker_count(split_paragraphs(read_text(chapter_path(n)))):
-                out.append(n)
-    return out
-
-
-def hits():
-    """{key: [(глава, абзац, оригинал, перевод, варианты, есть ли канон)]}"""
-    table = terms()
-    out = defaultdict(list)
-    for n in accepted():
-        s, r = split_paragraphs(read_text(chapter_path(n))), split_paragraphs(read_text(ru_path(n)))
+        if only is not None and n not in only:
+            continue
+        if not os.path.exists(ru_path(n)):
+            continue
+        r = split_paragraphs(read_text(ru_path(n)))
+        s = split_paragraphs(read_text(chapter_path(n)))
+        if marker_count(r) > marker_count(s):
+            continue
         if len(s) != len(r):
             continue
+        yield n, s, r
+
+
+def hits(only=None):
+    """{key: [(глава, абзац, оригинал, перевод, варианты, есть ли канон)]}
+
+    only — множество номеров глав (None — все принятые)."""
+    table = terms()
+    out = defaultdict(list)
+    comp = [(t, re.compile(t["src"]), re.compile(t["bad_re"]), re.compile(t["canon_re"]),
+             not _CONTEXT_RE.search(t["src"])) for t in table]
+    for n, s, r in _chapters(only):
+        # Шаблон без контекстных проверок, совпавший внутри абзаца, совпадёт и в склеенном
+        # тексте, поэтому предфильтр отбрасывает только главы, где термина точно нет.
+        joined = "\n".join(s)
+        live = [c for c in comp if not c[4] or c[1].search(joined)]
+        if not live:
+            continue
         for i, (a, b) in enumerate(zip(s, r), 1):
-            for t in table:
-                if not re.search(t["src"], a):
+            for t, src_rx, bad_rx, canon_rx, _ in live:
+                if not src_rx.search(a):
                     continue
-                var = [m.group(0) for m in re.finditer(t["bad_re"], b) if not re.match(t["canon_re"], m.group(0))]
-                out[t["key"]].append((n, i, a, b, var, bool(re.search(t["canon_re"], b))))
+                var = [m.group(0) for m in bad_rx.finditer(b) if not canon_rx.match(m.group(0))]
+                out[t["key"]].append((n, i, a, b, var, bool(canon_rx.search(b))))
     return out
 
 
@@ -191,7 +213,7 @@ def check():
             write_text(ru_path(n), snap)
             rolled += 1
             print("гл.%04d ОТКАТ — %s" % (n, why))
-    left = sum(1 for rows in hits().values() for r in rows if r[4] and str(r[0]) in plan)
+    left = sum(1 for rows in hits({int(k) for k in plan}).values() for r in rows if r[4])
     print("Изменено абзацев: %d, откатов глав: %d, осталось неканоничных абзацев: %d"
           % (changed_total, rolled, left))
 
