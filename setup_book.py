@@ -17,6 +17,20 @@ build_epub.py и config_ui.py не штампуются: они читают BOO
 Сюжетные эпохи тоже не штампуются: они заполняются по ходу перевода, агенты
 glossmap/glossmapcheck читают секцию BOOK.md сами.
 
+Языковые блоки. Часть правил в промптах агентов написана на примерах китайского
+оригинала. Такие места размечены блоками, каждый маркер — отдельной строкой:
+
+    <!-- lang:zh -->            (или список: <!-- lang:zh,ja -->)
+    текст для перечисленных языков
+    <!-- lang:else -->          (ветка необязательна)
+    текст для всех остальных
+    <!-- /lang -->
+
+Штамповка оставляет ветку языка оригинала (lang.py), строки маркеров
+выбрасывает. Вложенность не допускается; ошибка разметки останавливает скрипт
+до записи первого файла. Обновил шаблоны в уже проштампованной копии —
+повтори --apply: он доделает то, что осталось.
+
 После штамповки (и при пробном прогоне) скрипт ищет остатки прошлой книги —
 OLD_BOOK_MARKERS — и печатает каждое место: шаблоны инструмента писались под
 неё, и не всё в них было плейсхолдером.
@@ -55,6 +69,11 @@ OLD_BOOK_MARKERS = re.compile(
 SCAN_GLOBS = ("*.py", "*.md", "*.ps1", "tools/*.py", ".claude/agents/*.md")
 SCAN_SKIP = {"setup_book.py", "BOOK.md"}
 PER_FILE = 5     # файл, захардкоженный целиком (glossary_builder), не должен топить остальные
+
+# Языковые блоки в промптах (см. docstring). Маркер — целая строка, без пробелов по краям.
+LANG_OPEN = re.compile(r"^<!-- lang:([a-z]{2}(?:,[a-z]{2})*) -->$")
+LANG_ELSE = "<!-- lang:else -->"
+LANG_CLOSE = "<!-- /lang -->"
 
 
 def _field(book, label):
@@ -96,6 +115,56 @@ def brief_sentence(brief):
     """
     b = brief.rstrip()
     return b if b.endswith((".", "!", "?", "…")) else b + "."
+
+
+def apply_lang_blocks(text, code, where="?"):
+    """Оставляет в тексте ветки языковых блоков для языка code. -> (текст, число блоков).
+
+    Строки маркеров не выводятся. Если блок не дал ни строки, а вывод уже кончается
+    пустой строкой, пустая строка сразу после блока пропускается — иначе на месте
+    блока остался бы тройной перевод строки. Ошибка разметки — ValueError с
+    файлом (where) и номером строки.
+    """
+    out, nblocks = [], 0
+    inside, take, seen_else, emitted, opened_at = False, False, False, 0, 0
+    skip_blank = False
+    for i, line in enumerate(text.split("\n"), 1):
+        m = LANG_OPEN.match(line)
+        if m:
+            if inside:
+                raise ValueError("%s:%d: вложенный языковой блок (открыт в строке %d)" % (where, i, opened_at))
+            inside, take, seen_else, emitted, opened_at = True, code in m.group(1).split(","), False, 0, i
+            nblocks += 1
+            continue
+        if line == LANG_ELSE:
+            if not inside:
+                raise ValueError("%s:%d: <!-- lang:else --> вне языкового блока" % (where, i))
+            if seen_else:
+                raise ValueError("%s:%d: второй <!-- lang:else --> в блоке строки %d" % (where, i, opened_at))
+            seen_else, take = True, not take
+            continue
+        if line == LANG_CLOSE:
+            if not inside:
+                raise ValueError("%s:%d: <!-- /lang --> без открывающего маркера" % (where, i))
+            inside = False
+            skip_blank = not emitted and bool(out) and out[-1] == ""
+            continue
+        if line.startswith(("<!-- lang", "<!-- /lang")):
+            # Опечатка в маркере молча оставила бы в промпте обе ветки.
+            raise ValueError("%s:%d: маркер языкового блока не по форме: %s" % (where, i, line))
+        if inside:
+            if take:
+                out.append(line)
+                emitted += 1
+            continue
+        if skip_blank and line == "":
+            skip_blank = False
+            continue
+        skip_blank = False
+        out.append(line)
+    if inside:
+        raise ValueError("%s:%d: языковой блок не закрыт (<!-- /lang -->)" % (where, opened_at))
+    return "\n".join(out), nblocks
 
 
 def scan_old_book():
@@ -155,21 +224,34 @@ def main():
           "" if LANG.calibrated else " — норма объёма оценочная, см. python lang.py"))
     print("BRIEF :", meta["brief"][:100])
     print("TITLE :", meta["title"], "|", meta["title_cn"] or "—", "|", meta["title_en"] or "—")
-    total, empty = 0, []
+    # Первый проход — только проверка и подсчёт: ошибка разметки или незаполненное
+    # поле останавливают скрипт до записи первого файла.
+    total, empty, todo = 0, [], []
     for path in FILES:
         rel = os.path.relpath(path, HERE)
         t = io.open(path, encoding="utf-8").read()
+        try:
+            nblocks = apply_lang_blocks(t, LANG.code, rel)[1]
+        except ValueError as e:
+            raise SystemExit("Ошибка разметки языкового блока: %s" % e)
         found = {k: t.count(k) for k in values if k in t}
-        if not found:
+        # Файл с одними языковыми блоками (qcfix.md) — не «без плейсхолдеров»:
+        # иначе его блоки не обработались бы.
+        if not found and not nblocks:
             empty.append(rel)
             continue
         missing = [k for k in found if not values[k]]
         if missing:
             raise SystemExit("%s просит %s, а в BOOK.md это поле не заполнено (SET-ME)." % (rel, ", ".join(missing)))
-        n = sum(found.values())
+        n = sum(found.values()) + nblocks
         total += n
-        print("  %s: %d замен" % (rel, n))
-        if args.apply:
+        print("  %s: %d замен%s" % (rel, n, " (языковых блоков: %d, язык %s)" % (nblocks, LANG.code)
+                                     if nblocks else ""))
+        todo.append((path, rel, t))
+    if args.apply:
+        for path, rel, t in todo:
+            # Сначала языковые блоки: внутри веток плейсхолдеров нет, порядок безопасен.
+            t = apply_lang_blocks(t, LANG.code, rel)[0]
             # «{{BOOK_BRIEF}}.» — раньше общей замены, иначе точка шаблона встанет второй
             t = t.replace("{{BOOK_BRIEF}}.", values["{{BOOK_BRIEF}}"])
             for k, v in values.items():
