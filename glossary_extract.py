@@ -116,29 +116,28 @@ def count_pass(files):
 def drop_fragments(counts):
     """Remove n-grams that are merely a piece of a longer, equally common one.
 
-    Checks only the direct one-character extensions (c+g and g+c) by dictionary
-    lookup. Comparing every candidate against every other is O(n^2) and does not
-    finish on 44k candidates -- that is not a hypothetical, it timed out here.
+    Checks only the direct one-character extensions (c+g and g+c). Для каждой
+    n-граммы за один проход заранее считается лучший счётчик среди её
+    продолжений (best), так что проверка кандидата -- один поиск в словаре, без
+    перебора всех символов. Comparing every candidate against every other is
+    O(n^2) and does not finish on 44k candidates -- that is not a hypothetical,
+    it timed out here.
     """
     if LANG.extract != "ngram":
         # Слова и цепочки слов уже целые единицы: обрезков n-грамм среди них нет.
         return dict(counts)
-    chars = set()
-    for gram in counts:
-        chars.update(gram)
+    # best[k] -- максимальный счётчик n-граммы, получающейся из k добавлением
+    # одного символа слева или справа (g[1:] и g[:-1] для каждой g).
+    best = collections.defaultdict(int)
+    for gram, count in counts.items():
+        for k in (gram[1:], gram[:-1]):
+            if count > best[k]:
+                best[k] = count
 
+    max_len = max(NGRAM_LENGTHS)
     kept = {}
     for gram, count in counts.items():
-        if len(gram) >= max(NGRAM_LENGTHS):
-            kept[gram] = count
-            continue
-        threshold = FRAGMENT_RATIO * count
-        is_fragment = False
-        for ch in chars:
-            if counts.get(ch + gram, 0) >= threshold or counts.get(gram + ch, 0) >= threshold:
-                is_fragment = True
-                break
-        if not is_fragment:
+        if len(gram) >= max_len or best.get(gram, 0) < FRAGMENT_RATIO * count:
             kept[gram] = count
     return kept
 

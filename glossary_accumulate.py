@@ -133,6 +133,21 @@ def pick_canonical(ordered):
     return ordered[0][1], drifted, ordered[0][0]
 
 
+def needs_spread(cn, variants):
+    """Дойдёт ли термин до проверки разброса — те же дешёвые отсевы, что в main().
+
+    Без этого корпус пересчитывался после каждой главы ради всех терминов,
+    когда-либо отсеянных здесь же: они сохраняются только в rejected_last_run,
+    в `known` не попадают и при каждом запуске снова числятся новыми.
+    """
+    if len(cn) < MIN_LEN:
+        return False
+    ru = pick_canonical(variants)[0]
+    if LANG.has_source_script(ru):
+        return False
+    return ru[:1].isupper() or len({i for i, _v in variants}) >= 2
+
+
 def main():
     ap = argparse.ArgumentParser(description="Накопление терминов от переводчиков")
     ap.add_argument("--dry-run", action="store_true")
@@ -178,8 +193,15 @@ def main():
         print("Нечего добавлять.")
         raise SystemExit(0)
 
-    print("[+] Считаю разброс по корпусу...", flush=True)
-    docfreq, total = corpus_spread(set(fresh))
+    # Корпус читается только ради тех, кого не отсеют дешёвые проверки ниже:
+    # docfreq нужен лишь им. Цикл ниже не менять — отсевы и конфликты он
+    # по-прежнему записывает сам и в прежнем порядке.
+    need = {cn for cn, v in fresh.items() if needs_spread(cn, v)}
+    if need:
+        print("[+] Считаю разброс по корпусу (%d терминов)..." % len(need), flush=True)
+        docfreq, total = corpus_spread(need)
+    else:
+        docfreq, total = collections.Counter(), 0
 
     accepted, rejected, conflicts, deferred = [], [], [], []
     for cn, variants in sorted(fresh.items()):
