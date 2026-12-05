@@ -205,6 +205,16 @@ def find_claude():
 
 
 @functools.lru_cache(maxsize=None)
+def _cli_help(claude):
+    """Текст `claude --help`; "" — если не получилось. Один вызов на процесс."""
+    try:
+        return subprocess.run([claude, "--help"], capture_output=True, timeout=60,
+                              encoding="utf-8", errors="replace").stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+@functools.lru_cache(maxsize=None)
 def cli_isolation_flags(claude):
     """Флаги, отсекающие от агента MCP-серверы и навыки (skills) оператора.
     Берутся только те, что знает установленный claude (иначе он падает на
@@ -213,11 +223,7 @@ def cli_isolation_flags(claude):
         return ()
     # Один вызов `claude --help` на процесс (кэш по пути к claude). Любая
     # неудача проверки — флагов нет, claude запускается ровно как раньше.
-    try:
-        out = subprocess.run([claude, "--help"], capture_output=True, timeout=60,
-                             encoding="utf-8", errors="replace").stdout or ""
-    except (OSError, subprocess.SubprocessError):
-        return ()
+    out = _cli_help(claude)
     flags = []
     # --strict-mcp-config без --mcp-config означает ноль MCP-серверов: свой
     # JSON не передаём, экранировать нечего. Если администратор задал
@@ -251,9 +257,19 @@ def agent_cmd(prompt, agent=None, model="sonnet", p=None, effort=None):
         # ANTHROPIC_DEFAULT_*_MODEL (см. agent_env), сам флаг остаётся ролью.
         if model not in ROLES:
             model = resolve_model(p, model)
-    cmd = head + ["-p", prompt]
+    # prompt=None — задание придёт на stdin (autorun --inline): целое задание
+    # главы не помещается в аргумент командной строки на Windows.
+    cmd = head + ["-p"] + ([prompt] if prompt is not None else [])
     if agent:
         cmd += ["--agent", agent]
+    tools = agent_tools(agent)
+    # `tools: none` в описании агента — агент без инструментов: ему нечего
+    # разрешать, а claude CLI их и не показывает (если знает --tools).
+    no_tools = [t.lower() for t in tools] == ["none"]
+    if no_tools:
+        tools = []
+        if p["kind"] == "cli" and "--tools" in _cli_help(head[0]):
+            cmd += ["--tools", ""]
     # Только для claude CLI (llm_agent.py таких ключей не знает). Ставятся
     # и без agent: стартовая проверка agent_cmd('проверка') прогревает кэш.
     if p["kind"] == "cli":
@@ -266,7 +282,6 @@ def agent_cmd(prompt, agent=None, model="sonnet", p=None, effort=None):
     # а всё прочее без человека отклоняется автоматически.
     if p["kind"] == "cli" and hasattr(os, "geteuid") and os.geteuid() == 0:
         mode = ["--permission-mode", "acceptEdits", "--permission-prompts", "none"]
-        tools = agent_tools(agent)
         if tools:
             mode += ["--allowedTools", ",".join(tools)]
     else:

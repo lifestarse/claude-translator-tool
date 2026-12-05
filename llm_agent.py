@@ -479,12 +479,18 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="Агент для OpenAI-совместимых API")
-    ap.add_argument("-p", "--print", dest="prompt", required=True)
+    # Без значения — задание читается со stdin (autorun --inline).
+    ap.add_argument("-p", "--print", dest="prompt", nargs="?", default=None)
     ap.add_argument("--agent")
     ap.add_argument("--model", required=True)
     ap.add_argument("--permission-mode", default="bypassPermissions")   # совместимость
     ap.add_argument("--output-format", default="json")
     args = ap.parse_args()
+
+    if args.prompt is None:
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8")
+        args.prompt = sys.stdin.read()
 
     started = time.time()
     envelope = {"type": "result", "is_error": False, "num_turns": 0, "result": "",

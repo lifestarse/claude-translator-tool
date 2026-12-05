@@ -395,6 +395,107 @@ def has_pattern(blob, patterns):
     return False
 
 
+# --- Перевод одним запросом (--inline) --------------------------------------
+# Обычный переводчик делает три запроса на главу: Read задания, Write перевода,
+# строка отчёта. Третий заново оплачивает весь перевод как входной текст. В
+# режиме --inline задание уходит прямо в сообщении, а ответ модели и есть
+# перевод с отчётом в последней строке: запрос один, инструментов нет.
+INLINE_AGENT = "translator-inline"
+INLINE_BEGIN = "\n## Порядок работы\n"
+INLINE_END = "\n## Железные правила\n"
+INLINE_ORDER = """
+## Порядок работы
+
+Задание приходит прямо в сообщении: глоссарий для этой главы, ожидаемое число абзацев и исходный текст. Инструментов у тебя нет, читать и записывать файлы не нужно: твой ответ целиком станет файлом перевода.
+
+Ответ — ровно в таком виде:
+
+1. Перевод. Первый абзац — заголовок со своим маркером, дальше все абзацы по порядку, каждый начинается со своего маркера `[N]`. Между абзацами — пустая строка.
+2. Пустая строка.
+3. Последней строкой — ОДНА строка отчёта:
+   `NNNN ok | абзацев N | новые термины: <термин оригинала>=Русский, <термин оригинала>=Русский`
+   В «новых терминах» перечисли имена собственные, которых не было в глоссарии задания и которые ты перевёл сам. Если таких нет — «новые термины: нет».
+
+Больше в ответе нет ничего: ни предисловия, ни пояснений, ни ограждений кода, ни слов после строки отчёта. Не проси подтверждений.
+"""
+INLINE_REPORT_RE = re.compile(r"^(\d{4}) ok \| абзацев \d+ \| новые термины: \S.*$")
+INLINE_MARK_RE = re.compile(r"^\[\d+\]")
+
+
+def ensure_inline_agent():
+    """Собрать .claude/agents/translator-inline.md из translator.md.
+
+    Отдельной копии промпта нет: правила перевода берутся из translator.md как
+    есть, заменяется только раздел «Порядок работы» и шапка. Правка правил
+    переводчика доходит до обоих режимов сама."""
+    agents = os.path.join(ROOT, ".claude", "agents")
+    src = read_text(os.path.join(agents, "translator.md"))
+    m = re.match(r"^---\n(.*?)\n---\n", src, re.S)
+    a, b = src.find(INLINE_BEGIN), src.find(INLINE_END)
+    if not m or a < m.end() - 1 or b < a:
+        raise SystemExit(
+            "--inline: в .claude/agents/translator.md не найдены шапка и разделы "
+            "«## Порядок работы» / «## Железные правила» — промпт для режима "
+            "одного запроса собрать не из чего.")
+    head = []
+    for line in m.group(1).splitlines():
+        if line.startswith("name:"):
+            line = "name: " + INLINE_AGENT
+        elif line.startswith("tools:"):
+            continue
+        head.append(line)
+    head.append("tools: none")
+    text = "---\n%s\n---\n%s%s%s" % ("\n".join(head), src[m.end():a], INLINE_ORDER, src[b:])
+    path = os.path.join(agents, INLINE_AGENT + ".md")
+    if not os.path.exists(path) or read_text(path) != text:
+        write_text(path, text)
+
+
+def split_inline_reply(reply, idx):
+    """(перевод, строка отчёта, проблема). Любое отклонение от формы — проблема:
+    finalize приклеивает абзац без маркера к предыдущему, так что лишняя строка
+    модели молча попала бы в текст главы."""
+    lines = (reply or "").strip().splitlines()
+    if not lines:
+        return None, None, "пустой ответ"
+    report = lines[-1].strip()
+    m = INLINE_REPORT_RE.match(report)
+    if not m or int(m.group(1)) != idx:
+        return None, None, "последняя строка ответа — не отчёт: %s" % short(report, 80)
+    body = "\n".join(lines[:-1]).strip()
+    paras = [p.strip() for p in re.split(r"\n[ \t]*\n", body) if p.strip()]
+    if len(paras) < 2:
+        return None, None, "в ответе нет перевода или абзацы не разделены пустой строкой"
+    # Без маркера может быть только заголовок (finalize примет его за [1]).
+    bare = [i for i, p in enumerate(paras) if i and not INLINE_MARK_RE.match(p)]
+    if bare:
+        return None, None, "в ответе текст без маркера [N] (абзац %d): %s" % (
+            bare[-1] + 1, short(paras[bare[-1]], 60))
+    return body, report, None
+
+
+def run_inline(idx, model, effort):
+    """Глава одним запросом. Возвращает (ok, отчёт) как run_claude; перевод при
+    успехе уже лежит в ru/ и ждёт обычной приёмки."""
+    task_file = os.path.join(ROOT, "batches", "task_%04d.md" % idx)
+    if not os.path.exists(task_file):
+        return False, "нет файла задания batches/task_%04d.md" % idx
+    # Строка «Записать перевод в: …» — для режима с инструментами.
+    task = re.sub(r"(?m)^Записать перевод в: .*\n\n?", "", read_text(task_file), count=1)
+    ok, reply = run_claude(task, agent=INLINE_AGENT, tag="%04d" % idx, model=model,
+                           effort=effort, stdin=True)
+    if not ok:
+        return False, reply
+    body, report, problem = split_inline_reply(reply, idx)
+    if problem:
+        # Сырой ответ — в ru_rejected, чтобы было что разбирать.
+        os.makedirs(REJECT_DIR, exist_ok=True)
+        write_text(os.path.join(REJECT_DIR, "chapter_%04d.inline.txt" % idx), reply or "")
+        return False, "ответ не по форме: " + problem
+    write_text(ru_path(idx), body + "\n")
+    return True, report
+
+
 def classify(stdout, stderr, rc):
     """ok / ratelimit / network / auth / final / fail.
 
@@ -511,7 +612,8 @@ def reject_needs_backoff(agent_ok, why):
     return any(mark in text for mark in TRANSIENT_REJECT_MARKS)
 
 
-def run_claude(prompt, agent, timeout=CHAPTER_TIMEOUT, tag="", model="claude-opus-5-5", effort=None):
+def run_claude(prompt, agent, timeout=CHAPTER_TIMEOUT, tag="", model="claude-opus-5-5", effort=None,
+               stdin=False):
     """Run one headless agent, waiting out throttling for as long as it takes.
 
     Rate limits retry forever by design -- the whole point of the driver is that
@@ -521,7 +623,8 @@ def run_claude(prompt, agent, timeout=CHAPTER_TIMEOUT, tag="", model="claude-opu
     # Кто отвечает — подписка Claude или API-ключ другого провайдера —
     # решает активный профиль llm.py; форма вывода у всех одна.
     provider = llm.provider()
-    cmd = llm.agent_cmd(prompt, agent, model, provider, effort)
+    # stdin=True — промпт уходит на стандартный ввод, а не аргументом (--inline).
+    cmd = llm.agent_cmd(None if stdin else prompt, agent, model, provider, effort)
     env = llm.agent_env(provider)
     # llm_agent не должен спать дольше момента, когда мы убьём процесс по
     # timeout; claude CLI эту переменную не читает.
@@ -532,6 +635,7 @@ def run_claude(prompt, agent, timeout=CHAPTER_TIMEOUT, tag="", model="claude-opu
             proc = subprocess.run(
                 cmd, cwd=ROOT, env=env, capture_output=True, timeout=timeout,
                 encoding="utf-8", errors="replace",
+                **({"input": prompt} if stdin else {})
             )
             out = (proc.stdout or "") + "\n" + (proc.stderr or "")
             kind = classify(proc.stdout, proc.stderr, proc.returncode)
@@ -1063,6 +1167,9 @@ def main():
                          "(по умолчанию — как настроен claude CLI)")
     ap.add_argument("--fixer-model", default="opus",
                     help="модель для инженера при застрявшей главе (по умолчанию opus)")
+    ap.add_argument("--inline", action="store_true",
+                    help="перевод одним запросом: задание уходит в сообщении, ответ модели "
+                         "и есть перевод (без Read/Write; по умолчанию — три запроса на главу)")
     ap.add_argument("--status", action="store_true", help="показать состояние и выйти")
     args = ap.parse_args()
 
@@ -1152,8 +1259,11 @@ def main():
 
     log("=" * 62)
     log("Последовательный прогон: %d глав, с %d по %d" % (len(queue), queue[0], queue[-1]))
-    log("Агент: translator (%s%s). Лимиты пережидаются, работа не теряется."
-        % (args.model, ", effort %s" % args.effort if args.effort else ""))
+    if args.inline:
+        ensure_inline_agent()
+    log("Агент: %s (%s%s). Лимиты пережидаются, работа не теряется."
+        % (INLINE_AGENT + ", один запрос на главу" if args.inline else "translator",
+           args.model, ", effort %s" % args.effort if args.effort else ""))
     log("=" * 62)
 
     # Суд идёт окнами, а не одним куском на всю очередь. Раньше здесь стоял один
@@ -1228,10 +1338,13 @@ def main():
                 fp_attempt = stuck_fingerprint(idx)
                 run_py("build_batches.py", "--only", str(idx), allow_fail=True)
 
-                ok, report = run_claude(
-                    "Файл задания: batches/task_%04d.md" % idx,
-                    agent="translator", tag="%04d" % idx, model=args.model,
-                    effort=args.effort)
+                if args.inline:
+                    ok, report = run_inline(idx, args.model, args.effort)
+                else:
+                    ok, report = run_claude(
+                        "Файл задания: batches/task_%04d.md" % idx,
+                        agent="translator", tag="%04d" % idx, model=args.model,
+                        effort=args.effort)
                 if not ok:
                     # Отказ агента (сбой CLI, таймауты) — такая же неудачная
                     # попытка, как брак на приёмке, и считается в reasons. Раньше
