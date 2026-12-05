@@ -72,6 +72,14 @@ LOCK_STALE = 900               # держатель замка живёт сек
 REJECT_DIR = os.path.join(ROOT, "ru_rejected")
 MANIFEST = os.path.join(ROOT, "manifest.json")
 FIXES_DIR = os.path.join(ROOT, "fixes")
+# Публичная читалка собирается в фоне, не на пути перевода. Полная пересборка
+# растёт с книгой (12-26 с на 2000-4000 глав), а читателю чаще и не нужно.
+SITE_EVERY_SEC = 300
+# Должен совпадать с build_site.BUSY_EXIT. build_site не импортируем: импорт
+# читает BOOK.md, с побочными эффектами, и его состояние модуля устарело бы.
+SITE_BUSY = 75
+SITE_LOG = os.path.join(ROOT, ".site_cache", "build_site.log")
+_site = {"proc": None, "dirty": False, "last": 0.0, "rc": 0, "cap": None}
 
 CHAPTER_TIMEOUT = 900          # a chapter takes 1-4 min; 15 is a hang, not slowness
 # Судья окна в 100 глав — не глава: на пустом глоссарии новой книги первое окно
@@ -92,6 +100,15 @@ FIXER_AFTER = 3                # rejections before the engineer is called in
 FIXER_TIMEOUT = 1800           # it reads the corpus and reruns cleaners
 MAX_FIXER_RUNS = 2             # two failed diagnoses mean the run needs a human
 STUCK_SLEEP = 1800             # backoff once the engineer is out of ideas
+# Застрявшая глава не переводится заново каждые полчаса, а ждёт правки от
+# человека: раз в STUCK_POLL секунд сверяются только времена файлов. Без
+# всяких перемен повтор всё же будет раз в STUCK_RETRY — главе, которой нужна
+# лишь удачная попытка, это оставляет шанс (~4 перевода в сутки вместо ~48).
+STUCK_POLL = 60
+STUCK_RETRY = STUCK_SLEEP * 12   # 6 часов
+# Готовый ru/chapter_NNNN.txt судится, только если не менялся столько секунд:
+# файл, который ещё копируют, не бракуется на полуслове.
+HUMAN_FILE_SETTLE = 10
 MAX_SLEEP = 6 * 3600           # never trust a parsed reset time beyond this
 
 # Throttling and transport failures are told apart because they deserve very
@@ -379,7 +396,10 @@ def has_pattern(blob, patterns):
 
 
 def classify(stdout, stderr, rc):
-    """ok / ratelimit / network / fail.
+    """ok / ratelimit / network / auth / final / fail.
+
+    final — повтор этого же вызова не поможет (встроенный агент сам пометил
+    сбой как fatal); auth — нужен человек, прогон останавливается.
 
     The JSON envelope is authoritative whenever it parses, and its numbers must
     never be pattern-matched. Scanning the whole payload for "429" was wrong in
@@ -391,10 +411,14 @@ def classify(stdout, stderr, rc):
     data = envelope(stdout)
     if data is not None and rc == 0 and not data.get("is_error"):
         return "ok"
+    if data is not None and data.get("auth"):
+        return "auth"
     if data is not None and data.get("fatal"):
         # Встроенный агент (llm_agent.py) сам знает, что повтор не поможет:
-        # неверный ключ или имя модели. Ждать сеть тут — ждать вечно.
-        return "fail"
+        # ключ, имя модели, запрос, лимит шагов, обрезанный вывод, отказ.
+        # Ждать сеть тут — ждать вечно, а перезапуск того же вызова сожжёт
+        # токены впустую. Повторить попытку — дело внешнего цикла.
+        return "final"
 
     parts = [stderr or ""]
     if data is not None:
@@ -459,8 +483,32 @@ def sleep_noisily(seconds, why):
     while left > 0:
         time.sleep(min(step, left))
         left -= step
+        # Отложенная по SITE_EVERY_SEC сборка сайта не ждёт конца многочасовой
+        # паузы на лимите: уже принятая глава уходит читателю сейчас.
+        site_tick()
         if left > 0:
             log("    ... ещё %d мин" % round(left / 60))
+
+
+# Причины брака, за которыми может стоять сбой провайдера, а не ошибка
+# перевода: classify() считает успехом rc 0 без JSON-конверта, и тогда
+# пустой/оборванный вывод приходит сюда как обычный брак. Такие попытки
+# идут с прежней нарастающей паузой; брак по содержанию (маркеры, теги,
+# лишние абзацы, недоперевод) от ожидания не меняется и повторяется сразу.
+# Строки — из accept_chapter и common.validate_translation.
+TRANSIENT_REJECT_MARKS = (
+    'агент не создал файл перевода',
+    'пустой перевод',
+    'перевод слишком короткий',
+)
+
+
+def reject_needs_backoff(agent_ok, why):
+    """True, если перед следующей попыткой нужна прежняя пауза."""
+    if not agent_ok:
+        return True
+    text = why or ''
+    return any(mark in text for mark in TRANSIENT_REJECT_MARKS)
 
 
 def run_claude(prompt, agent, timeout=CHAPTER_TIMEOUT, tag="", model="claude-opus-5-5", effort=None):
@@ -475,6 +523,9 @@ def run_claude(prompt, agent, timeout=CHAPTER_TIMEOUT, tag="", model="claude-opu
     provider = llm.provider()
     cmd = llm.agent_cmd(prompt, agent, model, provider, effort)
     env = llm.agent_env(provider)
+    # llm_agent не должен спать дольше момента, когда мы убьём процесс по
+    # timeout; claude CLI эту переменную не читает.
+    env = dict(env, LLM_AGENT_TIMEOUT=str(int(timeout)))
     rate_waits, net_waits, hard_fails, timeouts = 0, 0, 0, 0
     while True:
         try:
@@ -506,10 +557,23 @@ def run_claude(prompt, agent, timeout=CHAPTER_TIMEOUT, tag="", model="claude-opu
 
         if kind == "auth":
             msg = error_text(proc.stdout, out).strip()[:200]
+            if provider["kind"] == "openai":
+                log("[!] провайдер отверг ключ: %s" % msg)
+                raise SystemExit(
+                    "Прогон остановлен: %s\nПроверь ключ и доступ профиля «%s» "
+                    "(python llm.py key %s) и перезапусти autorun.py — работа не потеряна."
+                    % (msg, provider["name"], provider["name"]))
             log("[!] CLI claude не авторизован: %s" % msg)
             raise SystemExit(
                 "Прогон остановлен: %s\nЗалогинься в консольном claude (запусти `claude`, "
                 "затем /login) и перезапусти autorun.py — работа не потеряна." % msg)
+
+        if kind == "final":
+            # Без ожидания сети и без паузы: повтор не поможет, попытку
+            # засчитывает внешний цикл.
+            msg = error_text(proc.stdout, out)
+            log("    [!] %s: повтор не поможет: %s" % (tag or agent, short(msg, 200)))
+            return False, msg
 
         if kind == "ratelimit":
             rate_waits += 1
@@ -549,6 +613,107 @@ def run_py(script, *args, allow_fail=False):
     if proc.returncode != 0 and not allow_fail:
         log("[!] %s вернул %d: %s" % (script, proc.returncode, (proc.stderr or "")[-300:]))
     return proc.returncode, (proc.stdout or "")
+
+
+def site_configured():
+    """Есть build_site.py и в BOOK.md заполнена «Папка сайта» (правило build_site.book_field)."""
+    if not os.path.exists(os.path.join(ROOT, "build_site.py")):
+        return False
+    try:
+        # Читается при каждом вызове: правка BOOK.md посреди прогона действует сразу.
+        text = read_text(os.path.join(ROOT, "BOOK.md"))
+    except (OSError, ValueError):
+        return False
+    m = re.search(r"- Папка сайта[^:\n]*:\s*(.+)", text)
+    value = m.group(1).strip() if m else ""
+    return bool(value) and not value.startswith(("SET-ME", "<!--"))
+
+
+def site_cap(queue, pos):
+    """Последняя глава, которую фоновой сборке можно брать: следующая непереведённая
+    сейчас пойдёт в перевод, финализацию и склейку, и сборка не должна застать её
+    наполовину готовой."""
+    nxt = next((q for q in queue[pos:] if not os.path.exists(ru_path(q))), None)
+    return None if nxt is None else nxt - 1
+
+
+def _site_reap():
+    """Забрать код завершившейся фоновой сборки (без ожидания)."""
+    proc = _site["proc"]
+    if proc is None or proc.poll() is None:
+        return
+    rc = proc.returncode
+    if rc == SITE_BUSY:
+        # Замок держал другой процесс, и его снимок мог не включать нашу главу.
+        _site["dirty"] = True
+    else:
+        if rc != 0 and rc != _site["rc"]:
+            # Только при смене кода: где сборка падает всегда (на Windows нет
+            # fcntl), строка не повторяется после каждой главы.
+            log("    [!] сборка сайта вернула %d, см. %s" % (rc, os.path.relpath(SITE_LOG, ROOT)))
+        _site["rc"] = rc
+    _site["proc"] = None
+
+
+def site_build(upto=None):
+    """Фоновая сборка читалки: никогда не ждёт и не бросает исключений.
+
+    Не чаще раза в SITE_EVERY_SEC, с --if-idle (занятый замок — код 75, запрос
+    остаётся) и --upto (глава в работе не попадает на сайт). Вывод — в
+    .site_cache/build_site.log, общий для слотов.
+    """
+    _site["cap"] = upto
+    _site_reap()
+    if (_site["proc"] is not None or not _site["dirty"]
+            or time.time() - _site["last"] < SITE_EVERY_SEC or not site_configured()):
+        return
+    try:
+        os.makedirs(os.path.dirname(SITE_LOG), exist_ok=True)
+        try:
+            if os.path.getsize(SITE_LOG) > 2000000:
+                os.replace(SITE_LOG, SITE_LOG + ".1")
+        except OSError:
+            pass
+        fh = open(SITE_LOG, "a", encoding="utf-8")
+        try:
+            # Заголовок различает перемешанные записи параллельных слотов.
+            fh.write("=== %s autorun pid %d, upto %s ===\n"
+                     % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), upto))
+            fh.flush()
+            # Без start_new_session: сборка остаётся в группе процессов autorun,
+            # и killpg из launcher_console и Ctrl+C гасят её вместе с ним. Это
+            # безопасно: все записи атомарны, а штамп .build пишется последним.
+            # stdout не наследуется: вывод autorun читает лаунчер.
+            proc = subprocess.Popen(
+                [sys.executable, "build_site.py", "--if-idle"]
+                + (["--upto=%d" % upto] if upto is not None else []),
+                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT)
+        finally:
+            fh.close()               # у потомка своя копия дескриптора
+    except OSError as e:
+        if _site["rc"] != -1:
+            log("    [!] сборку сайта не запустить: %s" % e)
+        _site["rc"] = -1             # dirty остаётся: попробуем на следующем тике
+        return
+    _site["proc"], _site["dirty"], _site["last"] = proc, False, time.time()
+
+
+def site_tick():
+    # Кап, сохранённый при последнем вызове, верен всё время, пока глава в работе.
+    site_build(_site["cap"])
+
+
+def site_build_final(*extra):
+    """Одна блокирующая сборка в конце прогона, без --if-idle и --upto."""
+    # Сначала дождаться своей фоновой: капнутая сборка, закончившись после
+    # финальной, выложила бы на одну главу меньше.
+    if _site["proc"] is not None:
+        _site["proc"].wait()
+        _site_reap()
+    # Ждёт сборки других слотов; если ничего не изменилось — «Без изменений».
+    rc, _ = run_py("build_site.py", *extra, allow_fail=True)
+    if rc != 0:
+        log("    [!] финальная сборка сайта вернула %d" % rc)
 
 
 def pending_chapters():
@@ -693,6 +858,113 @@ def reject_chapter(idx, why):
         # counted as a finished chapter by every other script in the project.
         os.replace(src, os.path.join(REJECT_DIR, "chapter_%04d.txt" % idx))
     log("    [брак] гл.%04d: %s" % (idx, why))
+
+
+def stuck_fingerprint(idx):
+    """Времена правки файлов, от которых зависит застрявшая глава.
+
+    Исходник, промпт переводчика, правила приёмки и сборки задания, вердикт
+    инженера и fixes/retry_NNNN (touch-файл: человек просит повторить). Общие
+    файлы, которые соседние слоты пишут после каждой главы (glossary_v2.json,
+    new_terms_raw.txt), сюда не входят — иначе ожидание будило бы каждый чих.
+    Исключение (excluded_chapters.json) проверяется напрямую.
+    """
+    paths = [
+        chapter_path(idx),
+        os.path.join(ROOT, ".claude", "agents", "translator.md"),
+        os.path.join(ROOT, "common.py"),
+        os.path.join(ROOT, "finalize.py"),
+        os.path.join(ROOT, "build_batches.py"),
+        os.path.join(ROOT, "lang.py"),
+        os.path.join(FIXES_DIR, "stuck_%04d.json" % idx),
+        os.path.join(FIXES_DIR, "retry_%04d" % idx),
+    ]
+    out = []
+    for p in paths:
+        try:
+            out.append((p, os.path.getmtime(p)))
+        except OSError:
+            out.append((p, None))
+    return tuple(out)
+
+
+def human_resolution(idx):
+    """Решил ли человек главу сам: 'excluded', 'done' или None.
+
+    Переводчика не зовёт. Готовый файл в ru/ судится той же приёмкой, что и
+    перевод агента (файл без маркеров finalize_one пропускает, и чистый текст
+    проверяется как есть). Не прошёл — уходит в ru_rejected с причиной в логе,
+    а не затирается следующим переводом. Файл моложе HUMAN_FILE_SETTLE секунд
+    не трогается. Повторный вызов на уже принятом файле снова даёт 'done'.
+    """
+    if idx in load_excluded():
+        return "excluded"
+    p = ru_path(idx)
+    try:
+        age = time.time() - os.path.getmtime(p)
+    except OSError:
+        return None
+    if age < HUMAN_FILE_SETTLE:
+        return None
+    log("    в ru/ найден готовый файл гл.%04d, проверяю приёмкой" % idx)
+    try:
+        good, why = accept_chapter(idx)
+    except (OSError, ValueError) as e:
+        # Файл не в UTF-8 (cp1251, UTF-16 из Блокнота) или не читается: исключение
+        # уронило бы слот, а после перезапуска непроверенный файл в ru/ сошёл бы
+        # за готовую главу. Пусть уходит в ru_rejected, как любой брак.
+        good, why = False, "файл не читается (%s: %s)" % (type(e).__name__, e)
+    if good:
+        log("    гл.%04d: готовый файл принят без перевода" % idx)
+        return "done"
+    reject_chapter(idx, "файл в ru/ не прошёл приёмку: %s" % why)
+    return None
+
+
+def wait_while_stuck(idx, fp0=None):
+    """Ждать, пока человек что-то поменяет, вместо перевода каждые полчаса.
+
+    Возвращается, когда глава решена человеком (исключена или принят готовый
+    файл — это разбирает верх цикла в main), когда изменился один из файлов
+    stuck_fingerprint или когда прошло STUCK_RETRY. В state ничего не пишет.
+
+    fp0 — отпечаток, снятый до последней попытки (main берёт его перед
+    build_batches и обновляет после инженера): правка, сделанная человеком,
+    пока шла попытка, этой попыткой не использована и будит ожидание на
+    первом же опросе, а не через STUCK_RETRY.
+    """
+    if fp0 is None:
+        fp0 = stuck_fingerprint(idx)
+    since = last_beat = time.time()
+    log("    [!] гл.%04d ждёт человека: правка правил/исходника, touch fixes/retry_%04d, "
+        "готовый ru/chapter_%04d.txt или запись в excluded_chapters.json. "
+        "Пока ничего не изменилось — не перевожу" % (idx, idx, idx))
+    while True:
+        time.sleep(STUCK_POLL)
+        # Отложенная сборка сайта не должна ждать часами вместе с главой.
+        site_tick()
+        if human_resolution(idx):
+            return
+        fp = stuck_fingerprint(idx)
+        if fp != fp0:
+            changed = [p for (p, m0), (_, m1) in zip(fp0, fp) if m0 != m1]
+            log("    гл.%04d: изменилось %s — пробую ещё раз"
+                % (idx, ", ".join(os.path.relpath(p, ROOT) for p in changed)))
+            names = {os.path.basename(p) for p in changed}
+            if names & {"common.py", "finalize.py", "lang.py"}:
+                # build_batches идёт отдельным процессом и правку видит, а
+                # проверка приёмки импортирована в этот процесс при старте.
+                log("    [!] правила приёмки загружены при старте слота: "
+                    "если менялась проверка, перезапустите слот")
+            return
+        now = time.time()
+        if now - since >= STUCK_RETRY:
+            log("    гл.%04d: %d ч без перемен, пробую ещё раз на удачу"
+                % (idx, round((now - since) / 3600)))
+            return
+        if now - last_beat >= 1800:
+            last_beat = now
+            log("    ... гл.%04d всё ещё ждёт, %d мин" % (idx, round((now - since) / 60)))
 
 
 def update_glossary(report_line, idx):
@@ -916,61 +1188,111 @@ def main():
         # missing chapter introduced, so one skip silently corrupts everything
         # downstream of it. Better to sit on a chapter for an hour.
         while True:
-            attempts += 1
-            state["attempts"][str(idx)] = attempts
-            save_state(state)
-
-            log("[%d/%d] гл.%04d, попытка %d" % (n, len(queue), idx, attempts))
-            run_py("build_batches.py", "--only", str(idx), allow_fail=True)
-
-            ok, report = run_claude(
-                "Файл задания: batches/task_%04d.md" % idx,
-                agent="translator", tag="%04d" % idx, model=args.model,
-                effort=args.effort)
-            if not ok:
-                # Отказ агента (сбой CLI, таймауты) — такая же неудачная
-                # попытка, как брак на приёмке, и считается в reasons. Раньше
-                # здесь был голый continue: глава, на которой агент падает
-                # каждый раз, крутилась вечно и не доходила до инженера.
-                log("    агент не справился: %s" % short(report, 200))
-                wait_for_internet()
-                good, why = False, "агент не справился: %s" % short(report, 150)
+            # Человек мог решить главу сам, пока она стояла: исключил её, положил
+            # готовый файл в ru/. Наш собственный ход файла в ru/ здесь не
+            # оставляет (готовые главы пропускает внешний continue, брак
+            # reject_chapter уносит в ru_rejected), так что найденный файл —
+            # от человека или другого инструмента. Переводчик тут не зовётся.
+            res = human_resolution(idx)
+            # Файл ещё копируется: не судить его и не давать переводчику его
+            # затереть — дождаться, пока он постоит HUMAN_FILE_SETTLE секунд.
+            while res is None and os.path.exists(ru_path(idx)):
+                try:
+                    left = HUMAN_FILE_SETTLE - (time.time() - os.path.getmtime(ru_path(idx)))
+                except OSError:
+                    break
+                if left <= 0:
+                    break
+                time.sleep(left + 0.1)
+                res = human_resolution(idx)
+            if res == "excluded":
+                log("    гл.%04d исключена человеком (%s), иду дальше"
+                    % (idx, load_excluded().get(idx) or "причина не указана"))
+                # Иначе set_aside продолжал бы числить её застрявшей.
+                state.get("fixer", {}).pop(str(idx), None)
+                save_state(state)
+                break
+            if res == "done":
+                # Готовый файл человека принят: дальше общий путь успеха.
+                good, why, report = True, None, ""
             else:
-                good, why = accept_chapter(idx)
-            if not good:
-                reject_chapter(idx, why)
-                reasons.append(why)
+                attempts += 1
+                site_build(idx - 1)     # отложенная сборка — до следующей попытки
+                state["attempts"][str(idx)] = attempts
+                save_state(state)
 
-                # Three rejections is the signal, not the count of a countdown:
-                # the engineer is called once per FIXER_AFTER failures, and its
-                # verdict is fed back in if a second call is needed.
-                if len(reasons) % FIXER_AFTER == 0 and fixer_runs < MAX_FIXER_RUNS:
-                    fixer_runs += 1
-                    verdict = call_fixer(idx, reasons, verdict, args.fixer_model)
-                    state["fixer"] = state.get("fixer", {})
-                    state["fixer"][str(idx)] = {
-                        "runs": fixer_runs,
-                        "verdict": verdict,
-                    }
-                    save_state(state)
-                    if verdict and verdict.get("retry"):
-                        # The cause is reportedly gone, so the next attempt is a
-                        # fresh start rather than a fourth identical failure.
-                        reasons = []
+                log("[%d/%d] гл.%04d, попытка %d" % (n, len(queue), idx, attempts))
+                # Отпечаток — до сборки задания: всё, что человек поменяет после
+                # этой точки, попытка уже не увидит, и ожидание должно на это
+                # проснуться.
+                fp_attempt = stuck_fingerprint(idx)
+                run_py("build_batches.py", "--only", str(idx), allow_fail=True)
+
+                ok, report = run_claude(
+                    "Файл задания: batches/task_%04d.md" % idx,
+                    agent="translator", tag="%04d" % idx, model=args.model,
+                    effort=args.effort)
+                if not ok:
+                    # Отказ агента (сбой CLI, таймауты) — такая же неудачная
+                    # попытка, как брак на приёмке, и считается в reasons. Раньше
+                    # здесь был голый continue: глава, на которой агент падает
+                    # каждый раз, крутилась вечно и не доходила до инженера.
+                    log("    агент не справился: %s" % short(report, 200))
+                    wait_for_internet()
+                    good, why = False, "агент не справился: %s" % short(report, 150)
+                else:
+                    good, why = accept_chapter(idx)
+                if not good:
+                    reject_chapter(idx, why)
+                    reasons.append(why)
+
+                    # Three rejections is the signal, not the count of a countdown:
+                    # the engineer is called once per FIXER_AFTER failures, and its
+                    # verdict is fed back in if a second call is needed.
+                    if len(reasons) % FIXER_AFTER == 0 and fixer_runs < MAX_FIXER_RUNS:
+                        fixer_runs += 1
+                        fp_pre = stuck_fingerprint(idx)
+                        verdict = call_fixer(idx, reasons, verdict, args.fixer_model)
+                        # Вердикт и правки инженера — не повод будить ожидание:
+                        # он сам решил, повторять ли. Поэтому то, что поменялось за
+                        # время его работы, входит в отпечаток, а правки человека,
+                        # сделанные во время самой попытки (до инженера), — нет:
+                        # шестая попытка всегда кончается инженером, и без этого
+                        # они тонули бы на STUCK_RETRY. retry_NNNN инженер не
+                        # трогает: его касание всегда от человека и всегда будит.
+                        retry_touch = os.path.join(FIXES_DIR, "retry_%04d" % idx)
+                        fp_attempt = tuple(
+                            post if pre != post and post[0] != retry_touch else att
+                            for att, pre, post in zip(fp_attempt, fp_pre,
+                                                      stuck_fingerprint(idx)))
+                        state["fixer"] = state.get("fixer", {})
+                        state["fixer"][str(idx)] = {
+                            "runs": fixer_runs,
+                            "verdict": verdict,
+                        }
+                        save_state(state)
+                        if verdict and verdict.get("retry"):
+                            # The cause is reportedly gone, so the next attempt is a
+                            # fresh start rather than a fourth identical failure.
+                            reasons = []
+                            continue
+
+                    if fixer_runs >= MAX_FIXER_RUNS:
+                        # Still blocking on purpose -- skipping corrupts the glossary
+                        # for every later chapter -- but at a pace that does not burn
+                        # the night's budget on a chapter nobody can translate.
+                        log("    [!] гл.%04d не поддаётся, инженер отработал %d раза. "
+                            "Нужен человек: fixes/stuck_%04d.json"
+                            % (idx, fixer_runs, idx))
+                        wait_while_stuck(idx, fp_attempt)
                         continue
 
-                if fixer_runs >= MAX_FIXER_RUNS:
-                    # Still blocking on purpose -- skipping corrupts the glossary
-                    # for every later chapter -- but at a pace that does not burn
-                    # the night's budget on a chapter nobody can translate.
-                    log("    [!] гл.%04d не поддаётся, инженер отработал %d раза. "
-                        "Нужен человек: fixes/stuck_%04d.json"
-                        % (idx, fixer_runs, idx))
-                    sleep_noisily(STUCK_SLEEP, "глава ждёт человека")
+                    if reject_needs_backoff(ok, why):
+                        sleep_noisily(min(15 * attempts, 120), "перевод не прошёл приёмку")
+                    else:
+                        # Брак по содержанию: ждать нечего, следующая попытка — сразу.
+                        time.sleep(2)
                     continue
-
-                sleep_noisily(min(15 * attempts, 120), "перевод не прошёл приёмку")
-                continue
 
             # Фраза, разрезанная между абзацами (запятая в конце, следующий со
             # строчной или с имени), склеивается сразу в обеих сторонах — до того,
@@ -981,9 +1303,11 @@ def main():
             update_glossary(report, idx)
             state["done"].append(idx)
             save_state(state)
-            # Публичная читалка подхватывает главу сразу; сбой сборки перевод не останавливает.
-            if os.path.exists(os.path.join(ROOT, "build_site.py")):
-                run_py("build_site.py", allow_fail=True)
+            # Публичная читалка получает главу в фоне, не чаще раза в SITE_EVERY_SEC:
+            # следующая глава не ждёт EPUB/PDF, сбой сборки перевод не останавливает,
+            # вывод — в .site_cache/build_site.log.
+            _site["dirty"] = True
+            site_build(site_cap(queue, n))
             ok_count += 1
             elapsed = (time.time() - started) / 60
             log("    готово | %s | всего %d, %.0f мин, ~%.1f мин/глава"
@@ -996,8 +1320,11 @@ def main():
                 since_audit, audit_from = 0, None
             break
 
+    site_build(None)                # не ждёт: последняя глава не стоит за судьёй
     if args.audit_every and since_audit:
         audit_glossary(args.judge_model or args.model, args.effort, audit_from, last_ok)
+    if ok_count and site_configured():
+        site_build_final("--files")  # файлы для скачивания догоняют страницы в конце прогона
     log("=" * 62)
     log("Прогон закончен: переведено %d из %d за %.0f мин"
         % (ok_count, len(queue), (time.time() - started) / 60))

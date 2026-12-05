@@ -26,7 +26,13 @@ BOOK_SUBTITLE = " · ".join(x for x in (_BOOK["title_cn"], _BOOK["title_en"]) if
 # Написание псевдонима — как у автора на карточке RanobeLIB (поле «Автор» в BOOK.md).
 BOOK_AUTHOR = _BOOK["author"]
 BOOK_LANG = "ru"
-BOOK_ID = f"urn:uuid:{uuid.uuid4()}"
+# Идентификатор книги — постоянный, а не uuid4 при каждом запуске: сайт регулярно пересобирает
+# EPUB (раз в N глав или раз в час), и со случайным id читалки (Calibre, Apple Books, Moon+)
+# заводили каждую скачанную версию отдельной книгой и теряли позицию чтения.
+# Ключ — название оригинала: русское название может смениться на официальное с
+# RanobeLIB, а написание автора правят. Меняется по-прежнему только dcterms:modified.
+_ID_KEY = _BOOK['title_cn'] or _BOOK['title_en'] or BOOK_TITLE
+BOOK_ID = 'urn:uuid:%s' % uuid.uuid5(uuid.NAMESPACE_URL, 'ranobe-ru:' + _ID_KEY.strip())
 _FILE_STEM = re.sub(r"[^0-9a-z]+", "_", _BOOK["title_en"].lower()).strip("_") or "book"
 DEFAULT_EPUB_PATTERN = _FILE_STEM + "_ru_{min_idx}-{max_idx}.epub"
 # Обложка — только из папки проекта (поле «Обложка EPUB»): файл с рабочего стола

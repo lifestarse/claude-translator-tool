@@ -3,15 +3,22 @@
 
 Берёт из ru/ главы, прошедшие приёмку, подряд с первой (глава, которую
 переводчик пишет прямо сейчас, ещё с маркерами и на сайт не попадает).
-Пересобирает страницы и файлы для скачивания (EPUB, FB2, TXT, HTML, PDF),
-только если набор глав изменился. autorun.py зовёт её после каждой главы.
+Пересобирает страницы, только если набор глав изменился, а файлы для
+скачивания (EPUB, FB2, TXT, HTML, PDF) — раз в N глав («Файлы раз в N глав»
+в BOOK.md) или раз в час, если они отстают. autorun.py зовёт её в фоне после
+принятых глав (не чаще раза в SITE_EVERY_SEC, с --if-idle и --upto) и один
+раз, с ожиданием и --files, в конце прогона; сборки одного проекта идут по
+очереди под замком.
 
 Настройки — раздел «Публичная читалка» в BOOK.md: папка сайта (её отдаёт
 веб-сервер), путь на сайте, слаг файлов, теги, аннотация. Обложка — cover.jpg.
 
     python build_site.py            собрать, если есть изменения
     python build_site.py --force    собрать заново
+    python build_site.py --files    догнать отстающие файлы для скачивания
     python build_site.py --no-pdf   без PDF (Chromium не нужен)
+    python build_site.py --if-idle  если идёт другая сборка — выйти с кодом 75
+    python build_site.py --upto N   не брать главы после N
 """
 
 import argparse
@@ -27,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 from common import CHAPTERS_DIR, ROOT, chapter_path, read_text, ru_path, split_paragraphs, validate_translation
@@ -88,18 +96,27 @@ CHROME = find_chrome()
 TAGS = [t.strip() for t in book_field("Теги").split(",") if t.strip()]
 SYNOPSIS = book_synopsis()
 SITE_NAME = book_field("Название сайта", "Читалка")
+# Файлы для скачивания — вся книга целиком, их сборка растёт линейно с числом
+# глав, а пересборка после каждой главы даёт N² за прогон (и так в каждом из
+# 16 слотов). Поэтому файлы догоняют страницы раз в FILES_EVERY глав, но не
+# отстают дольше FILES_MAX_AGE секунд; страницы глав собираются всегда.
+FILES_EVERY = int(re.sub(r"\D", "", book_field("Файлы раз в", "10")) or 10)
+FILES_MAX_AGE = 3600
+# Что лежит в files/: отпечаток, версия, число глав, время, список файлов.
+# Рядом с SITE/.build, а не в files/ — там чистка удаляет всё лишнее.
+FILES_META = os.path.join(SITE, ".files.json") if SITE else ""
 if not TOTAL and os.path.isdir(CHAPTERS_DIR):
     TOTAL = len([f for f in os.listdir(CHAPTERS_DIR) if f.startswith("chapter_") and f.endswith(".txt")])
 TITLE_RE = re.compile(r"^Глав[аы]\s*(\d+(?:-\d+)?)\s*[:.]\s*(.*)$")
 
 
-def collect():
+def collect(upto=None):
     """[(номер, название, [абзацы])] — подряд с первой главы, только принятые."""
     out = []
     indexes = sorted(int(f[8:-4]) for f in os.listdir(CHAPTERS_DIR)
                      if f.startswith("chapter_") and f.endswith(".txt"))
     n = indexes[0] if indexes else 1
-    while os.path.exists(chapter_path(n)) and os.path.exists(ru_path(n)):
+    while (upto is None or n <= upto) and os.path.exists(chapter_path(n)) and os.path.exists(ru_path(n)):
         text = read_text(ru_path(n))
         if validate_translation(read_text(chapter_path(n)), text):
             break
@@ -275,12 +292,26 @@ function apply(){var t=S.t||(matchMedia('(prefers-color-scheme: dark)').matches?
  var f=document.getElementById('fsv');if(f)f.textContent=S.fs||19;}
 function save(){localStorage.setItem(K,JSON.stringify(S));apply();}
 apply();
+// Оглавление в шторке грузится из chapters.json при первом открытии: в самой
+// странице главы его нет, иначе каждая новая глава переписывала бы все страницы.
+// Названия ставятся только через textContent.
+var L=0;
+function cur(){var c=document.querySelector('.drawer .cur');if(c)c.scrollIntoView({block:'center'})}
+function fill(){if(L){cur();return}L=1;
+ fetch('../chapters.json?t='+Math.floor(Date.now()/6e4)).then(function(x){if(!x.ok)throw 0;return x.json()}).then(function(a){
+  var f=document.createDocumentFragment();
+  a.forEach(function(c){var e=document.createElement('a'),s=document.createElement('span'),t=document.createElement('span');
+   e.href=c.n+'.html';if(String(c.n)===ch)e.className='cur';s.className='no';s.textContent=c.n;t.textContent=c.title;
+   e.appendChild(s);e.appendChild(t);f.appendChild(e)});
+  var l=document.getElementById('lst');l.textContent='';l.appendChild(f);
+  document.getElementById('tocn').textContent=' · '+a.length+' глав';cur()})
+ .catch(function(){L=0;document.getElementById('lst').innerHTML='<a href="../">Оглавление на странице книги</a>'})}
 window.R={t:function(v){S.t=v;save()},ff:function(v){S.ff=v;save()},w:function(v){S.w=+v;save()},
  fs:function(d){S.fs=Math.max(14,Math.min(30,(S.fs||19)+d));save()},
  lh:function(d){S.lh=Math.max(1.4,Math.min(2.4,Math.round(((S.lh||1.85)+d)*100)/100));save()},
  panel:function(){document.getElementById('panel').classList.toggle('on')},
  toc:function(o){document.getElementById('drawer').classList.toggle('on',o);document.getElementById('shade').classList.toggle('on',o);
-  if(o){var c=document.querySelector('.drawer .cur');if(c)c.scrollIntoView({block:'center'})}}};
+  if(o)fill()}};
 var ch=b.dataset.ch;if(ch){localStorage.setItem('hunter-last',ch);}
 document.addEventListener('keydown',function(e){if(e.target.tagName==='INPUT')return;
  if(e.key==='ArrowLeft'){var a=document.querySelector('a.prev:not(.off)');if(a)location=a.href}
@@ -315,7 +346,7 @@ def head(title, desc, extra=""):
             "<title>%s</title><meta name=\"description\" content=\"%s\">"
             "<meta property=\"og:title\" content=\"%s\"><meta property=\"og:image\" content=\"%s/cover.jpg\">"
             "<link rel=\"icon\" href=\"%s/cover.jpg\"><link rel=\"stylesheet\" href=\"%s/style.css?v=%s\">%s</head>"
-            % (esc(title), esc(desc), esc(title), BASE, BASE, BASE, VERSION, extra))
+            % (esc(title), esc(desc), esc(title), BASE, BASE, BASE, ASSET_V, extra))
 
 
 def is_break(p):
@@ -339,8 +370,6 @@ def chapter_page(ch, chapters, idx):
     next_n = chapters[idx + 1][0] if idx + 1 < len(chapters) else None
     body = "\n".join(para_html(p) for p in paras)
     words = sum(len(p.split()) for p in paras)
-    lst = "".join('<a href="%d.html"%s><span class="no">%d</span><span>%s</span></a>'
-                  % (c[0], ' class="cur"' if c[0] == n else "", c[0], esc(c[1])) for c in chapters)
     swatch = "".join('<button data-t="%s" style="background:%s" onclick="R.t(\'%s\')" title="%s"></button>'
                      % (k, col, k, lab) for k, col, lab in (
                          ("white", "#fff;border-color:#ddd", "Светлая"), ("cream", "#f6efe0", "Бумага"),
@@ -349,6 +378,9 @@ def chapter_page(ch, chapters, idx):
            % ("" if prev_n else " off", "%d.html" % prev_n if prev_n else "#", BASE,
               "" if next_n else " off", "%d.html" % next_n if next_n else "#"))
     t = "Глава %d. %s" % (n, name)
+    # В странице главы не должно быть ничего, что меняется с набором глав (их
+    # число, VERSION, время сборки), кроме ссылок «Назад/Далее»: иначе каждая
+    # новая глава переписывает все страницы. Оглавление шторки — из chapters.json.
     return (head("%s — %s" % (t, TITLE), "%s. Читать онлайн на русском." % t) +
             '<body class="rd" data-ch="%d"><script>%s</script><div class="prog" id="prog"></div>' % (n, THEME_INIT_JS.replace("hunter-", SLUG + "-")) +
             '<header class="top rtop"><div class="in">'
@@ -369,16 +401,15 @@ def chapter_page(ch, chapters, idx):
             '<button data-w="600" onclick="R.w(600)">Узко</button><button data-w="720" onclick="R.w(720)">Средне</button>'
             '<button data-w="900" onclick="R.w(900)">Широко</button></div></div></div>'
             '<div class="shade" id="shade" onclick="R.toc(false)"></div>'
-            '<aside class="drawer" id="drawer"><h3>Оглавление · %d глав</h3><div class="lst">%s</div></aside>'
-            % (len(chapters), lst) +
+            '<aside class="drawer" id="drawer"><h3>Оглавление<span id="tocn"></span></h3><div class="lst" id="lst"></div></aside>' +
             '<main class="page"><h1>%s</h1><div class="meta">%s · ≈%d мин чтения</div>'
             % (esc(t), esc(TITLE), max(1, words // 200)) +
             '<article class="txt">%s</article></main>' % body +
             '<nav class="nav">%s</nav>' % nav +
-            '<script src="%s/reader.js?v=%s"></script></body></html>' % (BASE, VERSION))
+            '<script src="%s/reader.js?v=%s"></script></body></html>' % (BASE, ASSET_V))
 
 
-def index_page(chapters, files):
+def index_page(chapters, files, files_done, files_version):
     done = len(chapters)
     pct = 100.0 * done / TOTAL
     toc = "".join('<a href="ch/%d.html"><span class="no">%d</span><span class="nm">%s</span></a>'
@@ -387,8 +418,10 @@ def index_page(chapters, files):
                    for n in range(done + 1, min(done + 4, TOTAL + 1)))
     # Версия сборки в адресе: Cloudflare кеширует PDF у себя и велит браузеру держать его
     # 4 часа поверх наших заголовков, — с новым адресом после пересборки качается новый файл.
+    # Версия своя у файлов (с их последней сборки), а не у страниц: иначе адрес менялся
+    # бы после каждой главы и Cloudflare заново качал бы тот же самый файл.
     dl = "".join('<a href="files/%s?v=%s" download="%s"><b>%s</b><small>%s · %s</small></a>'
-                 % (fn, VERSION, fn, label, note, size) for fn, label, note, size in files)
+                 % (fn, files_version, fn, label, note, size) for fn, label, note, size in files)
     stamp = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
     first = '<a class="btn main" href="ch/1.html">📖 Читать</a>' if chapters else ""
     return (head(TITLE + " — читать онлайн", " ".join(re.sub("<[^>]+>", " ", s) for s in SYNOPSIS)[:300]) +
@@ -407,7 +440,7 @@ def index_page(chapters, files):
             % "".join("<p>%s</p>" % esc(s) for s in SYNOPSIS) +
             '<section class="sec-card" id="downloads"><h2>Скачать книгу</h2><div class="dl">%s</div>'
             '<p style="color:var(--muted);font-size:13px;margin:12px 0 0">Файлы обновляются автоматически по мере перевода. '
-            'Сейчас в них главы 1–%d.</p></section>' % (dl, done) +
+            'Сейчас в них главы 1–%d.</p></section>' % (dl, files_done) +
             '<section class="sec-card"><h2>Оглавление <button class="sort" id="sort">Сначала новые ↑</button></h2>'
             '<div class="toc" id="toc">%s</div></section>' % toc +
             '<footer>Любительский перевод · обновлено %s</footer></div>' % stamp +
@@ -507,6 +540,12 @@ def make_epub(last):
 # одной (~250 МБ), кэшируются по содержимому и склеиваются pypdf с закладками.
 PDF_PART = 30
 PDF_LOCK = "/tmp/translator-site-pdf.lock"  # общий на сервер: PDF рендерится по одному
+# Замок проекта: параллельные слоты и фоновые сборки затирали друг другу
+# index.html и chapters.json и удаляли чужие файлы в files/, да и одну работу
+# дважды делать незачем. Порядок замков всегда BUILD_LOCK (проект), потом
+# PDF_LOCK (сервер), никогда наоборот — взаимной блокировки нет.
+BUILD_LOCK = os.path.join(ROOT, ".site_cache", "build.lock")
+BUSY_EXIT = 75  # --if-idle при занятом замке; autorun.SITE_BUSY должен совпадать
 PDF_CACHE = os.path.join(ROOT, ".site_cache", "pdf")
 PDF_CSS = ("@page{size:A4;margin:18mm 17mm}"
            "body{margin:0;font:12pt/1.55 Georgia,'PT Serif',serif;color:#111}"
@@ -589,44 +628,160 @@ def make_pdf(chapters, out):
     return True
 
 
+def same(path, data):
+    """Файл на диске уже содержит ровно эти данные."""
+    try:
+        with open(path, "rb") as f:
+            return f.read() == data.encode("utf-8")
+    except OSError:
+        return False
+
+
 def human(n):
     return "%.1f МБ" % (n / 1048576.0) if n >= 1048576 else "%d КБ" % max(1, n // 1024)
 
 
+def load_files_meta():
+    """Описание файлов для скачивания из SITE/.files.json или None — тогда пересобрать."""
+    try:
+        with open(FILES_META, encoding="utf-8") as f:
+            meta = json.load(f)
+        if not isinstance(meta, dict) or not all(k in meta for k in ("fp", "files", "done")):
+            return None
+        # Файл, удалённый руками после чистки, — тоже повод пересобрать: иначе
+        # страница книги ссылалась бы на то, чего нет.
+        for item in meta["files"]:
+            if len(item) != 4 or not os.path.exists(os.path.join(SITE, "files", item[0])):
+                return None
+        return meta
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def files_due(meta, chapters, fp, args):
+    """Пора ли пересобирать файлы для скачивания (порог FILES_EVERY или FILES_MAX_AGE)."""
+    if args.force or meta is None:
+        return True
+    if meta["fp"] == fp:
+        return False             # файлы уже ровно по этим главам, --files тоже не нужен
+    if args.files or FILES_EVERY <= 1:
+        return True
+    try:
+        if len(chapters) < meta["done"]:
+            return True          # префикс укоротился: в файлах может быть откатанная глава
+        if len(chapters) - meta["done"] >= FILES_EVERY:
+            return True
+        return time.time() - meta.get("time", 0) >= FILES_MAX_AGE
+    except TypeError:
+        return True              # испорченные поля — пересобрать
+
+
 def main():
-    global VERSION
+    global VERSION, ASSET_V
     ap = argparse.ArgumentParser(description="Сборка публичной читалки")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--files", action="store_true",
+                    help="пересобрать файлы для скачивания, если они отстают, не дожидаясь порога")
     ap.add_argument("--no-pdf", action="store_true")
+    ap.add_argument("--if-idle", action="store_true",
+                    help="если идёт другая сборка — выйти сразу с кодом 75")
+    ap.add_argument("--upto", type=int, metavar="N",
+                    help="не брать главы после N (глава N+1 сейчас в работе у autorun)")
     args = ap.parse_args()
 
     if not SITE:
         raise SystemExit("Укажи «Папка сайта» в разделе «Публичная читалка» BOOK.md.")
-    chapters = collect()
+    # Замок держится до выхода из main() (в том числе на ранних return): lock —
+    # локальная переменная, её не закрываем. При выходе или kill его снимает ОС.
+    # По умолчанию ждём чужую сборку, чтобы ручной запуск, --force и финальная
+    # сборка autorun не терялись; сразу выходит только фоновая с --if-idle.
+    os.makedirs(os.path.join(ROOT, ".site_cache"), exist_ok=True)
+    lock = open(BUILD_LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if args.if_idle:
+            print("Сборка уже идёт в другом процессе.")
+            sys.exit(BUSY_EXIT)
+        print("Идёт другая сборка — жду её.", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    chapters = collect(args.upto)
     if not chapters:
         print("Нет принятых глав.")
         return
     fp = fingerprint(chapters)
+    meta = load_files_meta()
+    due = files_due(meta, chapters, fp, args)
     stamp_file = os.path.join(SITE, ".build")
-    if not args.force and os.path.exists(stamp_file) and open(stamp_file).read() == fp:
+    # Страницы свежие, а файлы отстают (конец прогона, ручной --files) — сборка
+    # идёт целиком: лишний проход по страницам ничего не перепишет.
+    if (not args.force and not due and os.path.exists(stamp_file)
+            and open(stamp_file).read() == fp):
         print("Без изменений: %d глав." % len(chapters))
         return
     VERSION = fp[:8]
     last = chapters[-1][0]
 
-    write(os.path.join(SITE, "style.css"), font_css() + CSS)
+    # Версия стилей и скрипта — по их содержимому, а не по набору глав: страницы
+    # глав ссылаются на неё и не меняются, пока не поменяется оформление.
+    css = font_css() + CSS
+    js = READER_JS.replace("hunter-", SLUG + "-")
+    ASSET_V = hashlib.sha1((css + "\n" + js).encode("utf-8")).hexdigest()[:8]
+    write(os.path.join(SITE, "style.css"), css)
     if os.path.isdir(FONTS_DIR):
         for fn in sorted(os.listdir(FONTS_DIR)):
             if fn.endswith(".woff2") or fn == "LICENSES.txt":
                 with open(os.path.join(FONTS_DIR, fn), "rb") as f:
                     write(os.path.join(SITE, "fonts", fn), f.read())
-    write(os.path.join(SITE, "reader.js"), READER_JS.replace("hunter-", SLUG + "-"))
+    write(os.path.join(SITE, "reader.js"), js)
     if os.path.exists(COVER):
         shutil.copyfile(COVER, os.path.join(SITE, "cover.jpg"))
+    # Пишутся только страницы, чьи байты изменились: сравнение с файлом на диске
+    # ловит и новую главу (у предыдущей появляется «Далее»), и правку оформления,
+    # и удалённый руками файл.
+    rewritten = 0
     for i, ch in enumerate(chapters):
-        write(os.path.join(SITE, "ch", "%d.html" % ch[0]), chapter_page(ch, chapters, i))
+        path = os.path.join(SITE, "ch", "%d.html" % ch[0])
+        page = chapter_page(ch, chapters, i)
+        if not same(path, page):
+            write(path, page)
+            rewritten += 1
+    # Сразу за страницами: шторка увидит новую главу, как только есть её страница.
+    write(os.path.join(SITE, "chapters.json"),
+          json.dumps([{"n": n, "title": name} for n, name, _ in chapters], ensure_ascii=False))
 
     fdir = os.path.join(SITE, "files")
+    if not due:
+        # Перечитать перед index.html: под BUILD_LOCK файлы никто не трогает, но
+        # их могли удалить руками — тогда собрать их сейчас.
+        fresh = load_files_meta()
+        if fresh is None:
+            due = True
+        else:
+            meta = fresh
+    if due:
+        files = build_files(chapters, last, fdir, args)
+        files_version, files_done = VERSION, len(chapters)
+        write(FILES_META, json.dumps({"fp": fp, "version": VERSION, "done": len(chapters), "last": last,
+                                      "time": time.time(), "files": files}, ensure_ascii=False))
+    else:
+        # Файлы прежние: в fdir ничего не удаляем и make_* не зовём.
+        files = [tuple(f) for f in meta["files"]]
+        files_version, files_done = meta.get("version", VERSION), meta["done"]
+
+    write(os.path.join(SITE, "index.html"), index_page(chapters, files, files_done, files_version))
+    write(stamp_file, fp)
+    if due:
+        print("Собрано: %d глав, файлы: %s; страниц глав переписано: %d"
+              % (len(chapters), ", ".join(f[1] for f in files), rewritten))
+    else:
+        print("Собрано: %d глав, файлы прежние (главы 1–%d, обновятся через %d глав или по времени);"
+              " страниц глав переписано: %d"
+              % (len(chapters), files_done, max(1, FILES_EVERY - (len(chapters) - files_done)), rewritten))
+
+
+def build_files(chapters, last, fdir, args):
+    """EPUB/FB2/TXT/HTML/PDF всей книги; старые файлы из fdir удаляются."""
     base = "%s_1-%d" % (SLUG, last)
     produced = [
         (base + ".epub", "EPUB", "читалки, телефоны", make_epub(last)),
@@ -647,15 +802,11 @@ def main():
     for old in os.listdir(fdir):
         if old not in keep and not old.startswith(".tmp-"):
             os.remove(os.path.join(fdir, old))
-
-    write(os.path.join(SITE, "index.html"), index_page(chapters, files))
-    write(os.path.join(SITE, "chapters.json"),
-          json.dumps([{"n": n, "title": name} for n, name, _ in chapters], ensure_ascii=False))
-    write(stamp_file, fp)
-    print("Собрано: %d глав, файлы: %s" % (len(chapters), ", ".join(f[1] for f in files)))
+    return files
 
 
 VERSION = "0"
+ASSET_V = "0"
 
 if __name__ == "__main__":
     main()
