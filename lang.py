@@ -234,6 +234,7 @@ class Profile(object):
         self.open = open_
         self.transcription = transcription
         self._morph = None
+        self._term_rx = {}
 
     @property
     def morph(self):
@@ -242,13 +243,40 @@ class Profile(object):
             self._morph = Morph(self.code)
         return self._morph
 
+    def term_rx(self, term):
+        """Регэксп термина для алфавитных языков (script_re is None): ключ с
+        начала слова, справа — только допустимые окончания."""
+        rx = self._term_rx.get(term)
+        if rx is None:
+            # Ключ должен начинаться с границы слова: иначе «Han» находится
+            # в «Hand», «core» — в «scored», и в задание идут чужие термины.
+            # Буква — любого алфавита ([^\W\d_], а не [A-Za-z]: é, ż, ä), но не
+            # цифра и не подчёркивание: «Lv.5», «S-rank» должны находиться.
+            if self.code == "en":
+                # Английский: только множественное и притяжательное
+                # (Goblins, Hunter's, Hunters') — без них термин во
+                # множественном числе выпал бы из задания; «Ash» в «Ashley» — нет.
+                tail = r"(?:['’]s|['’]|e?s)?"
+            else:
+                # Остальные склоняются: правая сторона открыта, чтобы без
+                # simplemma находились Wächters, Wiedźmina; отсекаются лишь
+                # вхождения внутрь слова.
+                tail = r"[^\W\d_]*"
+            rx = re.compile(r"(?<![^\W\d_])" + re.escape(term) + tail + r"(?![^\W\d_])")
+            self._term_rx[term] = rx
+        return rx
+
     def term_in(self, term, text, forms=None):
         """Встречается ли термин глоссария в тексте оригинала.
 
-        Сначала дословно. Если не нашёлся, а язык склоняется и библиотека
-        стоит, — по словарным формам: «Wächter» найдётся в «des Wächters».
+        Сначала дословно: для иероглифов и прочих письменностей без пробелов —
+        подстрокой, для алфавитных языков — с начала слова (term_rx), чтобы
+        «Han» не находился в «Hand». Если не нашёлся, а язык склоняется и
+        библиотека стоит, — по словарным формам: «Wächter» найдётся в
+        «des Wächters».
         """
-        if term in text:
+        hit = term in text if self.script_re is not None else bool(self.term_rx(term).search(text))
+        if hit:
             return True
         if self.morph.backend != "simplemma":
             return False

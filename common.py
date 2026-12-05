@@ -157,6 +157,26 @@ def split_paragraphs(text):
     return [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
 
 
+def para_bounds(text):
+    """(первая, последняя строка) каждого абзаца, нумерация с 1, как у инструмента Read.
+
+    Строки режем по '\n', а не splitlines(): Read считает строки по '\n', а
+    splitlines режет ещё и по U+2028/U+2029, \x0c, \x1c… — номера бы поехали.
+    Пустой хвост после финального '\n' просто закрывает последний абзац."""
+    lines = text.split("\n")
+    out, start = [], None
+    for n, line in enumerate(lines, 1):
+        if line.strip():
+            if start is None:
+                start = n
+        elif start is not None:
+            out.append((start, n - 1))
+            start = None
+    if start is not None:
+        out.append((start, len(lines)))
+    return out
+
+
 def marker_count(paras):
     """Сколько абзацев открывается скобочным номером «[N] »."""
     return sum(1 for p in paras if PARA_MARKER_RE.match(p))
@@ -622,6 +642,31 @@ def relevant_terms(terms, source_text, limit=120):
     hits = [t for t in terms if LANG.term_in(t["cn"], source_text, forms)]
     hits.sort(key=lambda t: (-len(t["cn"]), -(t.get("total_mentions") or 0)))
     return hits[:limit]
+
+
+_NOTE_COUNT_RE = re.compile(r"^Встречается(?: \d+ раз)? в \d+ глав\w*\.?$")
+_NOTE_AUDIT_RE = re.compile(r"^аудит \d{2}\.\d{2}\.\d{4}:\s*")
+_NOTE_VERDICT_RE = re.compile(r"^[a-z_]+$")
+
+
+def term_note(t):
+    """Часть description термина, которую стоит показать переводчику.
+
+    Служебные пометки конвейера переводчику ничего не дают и только занимают
+    место в задании: счётчик «Встречается N раз в M главах» и голый код
+    вердикта аудита («аудит 05.12.2026: new»). У пометки аудита снимается
+    префикс с датой, осмысленный текст после него остаётся. Описания из
+    выверенного глоссария, от агентов и арбитра проходят как есть.
+    """
+    note = t.get("description") or ""
+    if _NOTE_COUNT_RE.match(note.strip()):
+        return ""
+    m = _NOTE_AUDIT_RE.match(note.strip())
+    if m:
+        note = note.strip()[m.end():].strip()
+        if not note or _NOTE_VERDICT_RE.match(note):
+            return ""
+    return note
 
 
 # --------------------------------------------------------------------------

@@ -36,6 +36,7 @@ from common import (
     ru_path,
     save_json,
     split_paragraphs,
+    term_note,
     write_text,
 )
 
@@ -83,7 +84,9 @@ def arc_title_block(idx, terms=()):
     except ImportError:
         return ""
     want = tg.lookup(idx)
-    if not want:
+    # Полная сборка нужна, только если у арки уже есть переведённая глава:
+    # иначе lookup всё равно промахнётся, а обход всего корпуса стоит ~1 с на попытку.
+    if not want and tg.arc_translated(idx):
         tg.build(quiet=True)
         want = tg.lookup(idx)
     if want:
@@ -124,8 +127,9 @@ def glossary_block(terms, pronoun_rules):
         bits = ["**%s** = %s" % (t["cn"], t["ru"])]
         if t.get("gender"):
             bits.append("род: %s" % t["gender"])
-        if t.get("description"):
-            bits.append(t["description"])
+        note = term_note(t)
+        if note:
+            bits.append(note)
         lines.append("- " + " | ".join(bits))
     if pronoun_rules:
         lines += ["", "### Согласование в роде", ""]

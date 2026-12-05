@@ -74,6 +74,26 @@ def source_key_rx(cn):
     return re.compile(r"(?<![A-Za-z])" + r"\s+".join(parts) + r"(?![a-z])")
 
 
+def fold(text):
+    """Текст для быстрой проверки ключа: нижний регистр, ’ → '."""
+    return text.lower().replace("’", "'")
+
+
+def source_key_probe(cn):
+    """Подстрока, без которой source_key_rx(cn) заведомо не совпадёт в fold(текста); None — проверки нет."""
+    # Берём только ASCII-слова ключа: в совпадении source_key_rx каждый их символ —
+    # либо [Xx] (первая буква многословного ключа), либо ['’], либо сам символ
+    # (re.I нет), так что после fold() текста совпавший кусок даёт ровно fold(слова).
+    # Слова не из ASCII (ß, İ, сигма) пропускаем: lower() меняет их непредсказуемо.
+    # Для письменностей без пробелов — None: там поиск чувствителен к регистру, и в
+    # fold() текста потерялись бы ключи вроде «S급» и «Ｓ級». Пустой ключ — тоже None.
+    if LANG.script_re is not None:
+        return None
+    words = [fold(w) for w in cn.split()]
+    words = [w for w in words if w.isascii()]
+    return max(words, key=len) if words else None
+
+
 def translated_chapters(lo=None, hi=None):
     """Номера глав, у которых есть и оригинал, и перевод."""
     out = []
@@ -101,5 +121,5 @@ def gender_label(code, fallback=""):
     return GENDER.get(code, code) or fallback
 
 
-__all__ = ["stem_of", "canon_rx", "source_key_rx", "translated_chapters", "aligned", "gender_label",
-           "CHAPTERS_DIR"]
+__all__ = ["stem_of", "canon_rx", "source_key_rx", "fold", "source_key_probe", "translated_chapters", "aligned",
+           "gender_label", "CHAPTERS_DIR"]

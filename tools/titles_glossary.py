@@ -24,7 +24,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from common import (  # noqa: E402
-    CHAPTERS_DIR, chapter_path, load_json, marker_count, read_text, ru_path, split_paragraphs, write_text,
+    CHAPTERS_DIR, RU_DIR, chapter_path, load_json, marker_count, read_text, ru_path, split_paragraphs,
+    write_text,
 )
 
 FILE = os.path.join(ROOT, "titles_glossary.json")
@@ -36,6 +37,7 @@ NUM_PREFIX_RE = re.compile(
     r"(?:chapter|chap\.?|ch\.|episode|ep\.?|cap[ií]tulo|chapitre|kapitel|rozdział|bölüm|chương|"
     r"глава|розділ)\s*\d+|\d+)\s*[.:：、)\]\-–—]?\s*", re.I)
 RU_TITLE_RE = re.compile(r"^Глав[аы]\s+[\d\-–]+\s*:\s*(.*)$")
+RU_FILE_RE = re.compile(r"^chapter_(\d+)\.txt$")
 
 
 def chapter_indexes():
@@ -47,7 +49,9 @@ def source_title(n):
     """(ключ арки, название в оригинале без номера части, номер части) или (None, None, None)."""
     if not os.path.exists(chapter_path(n)):
         return None, None, None
-    line = read_text(chapter_path(n)).split("\n", 1)[0].strip()
+    # Нужна только первая строка: не читаем всю главу (обход корпуса — тысячи файлов).
+    with open(chapter_path(n), "r", encoding="utf-8") as f:
+        line = f.readline().strip()
     t = NUM_PREFIX_RE.sub("", line, count=1).strip()
     m = PART_RE.match(t)
     base, part = (m.group(1).strip(), int(m.group(2))) if m else (t, None)
@@ -57,6 +61,24 @@ def source_title(n):
     key = base.replace("’", "'").strip(" .")
     key = re.sub(r"^(?:the|a|an)\s+(?=\w\w)", "", key, flags=re.I).lower()
     return key, base, part
+
+
+def arc_translated(n):
+    """Есть ли в ru/ глава с тем же ключом арки, что у n (включая саму n).
+
+    Только тогда build() может дать lookup(n) ответ; иначе полный обход
+    корпуса (~1 с на 4000 глав) — чистая трата. Ключи считаются заново из
+    оригиналов, поэтому смена заголовка (clean_corpus, перекачка) учтена.
+    """
+    key = source_title(n)[0]
+    if not key or not os.path.isdir(RU_DIR):
+        return False
+    for f in os.listdir(RU_DIR):
+        # Строгий шаблон: временные файлы write_text и прочие имена в ru/ пропускаем.
+        m = RU_FILE_RE.match(f)
+        if m and source_title(int(m.group(1)))[0] == key:
+            return True
+    return False
 
 
 def ru_title(n):
@@ -99,8 +121,15 @@ def lookup(n, data=None):
 
 
 def build(quiet=False):
-    data = load()
+    raw = load_json(FILE, None)
+    if raw is None and os.path.exists(FILE):
+        # Файл правят руками: опечатка или недописанный файл читаются как пустой
+        # глоссарий, и запись поверх стёрла бы все ручные «ru». Не трогаем.
+        print("titles_glossary.json не читается — пропускаю запись", file=sys.stderr)
+        return
+    data = raw or {"titles": {}}
     added = 0
+    changed = False
     for n in accepted():
         key, base, part = source_title(n)
         if not key:
@@ -110,9 +139,13 @@ def build(quiet=False):
             _, name = ru_title(n)
             data["titles"][key] = {"src": base, "ru": name, "chapters": [n]}
             added += 1
+            changed = True
         elif n not in entry["chapters"]:
             entry["chapters"].append(n)
-    save(data)
+            changed = True
+    # Без изменений не переписываем: ручная правка (отступы, порядок) остаётся байт в байт.
+    if changed or not os.path.exists(FILE):
+        save(data)
     if not quiet:
         print("Арок в глоссарии названий: %d (новых: %d) -> %s" % (len(data["titles"]), added, os.path.basename(FILE)))
 
@@ -123,6 +156,10 @@ def stems(ru):
 
 
 def check(apply=False):
+    # Арки из одной главы теперь попадают в файл только через build
+    # (build_batches зовёт его лишь для арок с переведённой главой),
+    # а check сверяет каждый заголовок с lookup — сначала дополняем файл.
+    build(quiet=True)
     data = load()
     terms = [(e.get("cn", "").strip(), e.get("ru", "").strip())
              for e in (load_json(GLOSSARY_V2, {}) or {}).get("glossary", [])]

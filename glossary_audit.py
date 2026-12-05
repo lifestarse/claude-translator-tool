@@ -38,7 +38,7 @@ import subprocess
 import sys
 
 from common import ROOT, load_json, save_json
-from term_match import aligned, gender_label, source_key_rx, translated_chapters
+from term_match import aligned, fold, gender_label, source_key_probe, source_key_rx, translated_chapters
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -52,6 +52,18 @@ REPORTS_FILE = os.path.join(ROOT, "new_terms_raw.txt")
 AGENT = "glossaudit"
 BATCH = 80
 EXAMPLES = 3
+# Служебные пометки конвейера (сколько глав, когда шёл аудит): судье они не говорят,
+# что за сущность перед ним, а канон растёт с каждым аудитом.
+PROCESS_NOTE = re.compile(r'^(?:встречается(?: \d+ раз)? в \d+ глав\w*\.?$|аудит \d\d\.\d\d\.\d{4}:\s*)', re.I)
+VERDICT_WORDS = {'same_as_curated', 'duplicate', 'new', 'drop'}
+
+
+def _ref_note(desc):
+    """Пояснение для справочника судьи без служебных пометок конвейера."""
+    d = re.sub(r'\s+', ' ', str(desc or '')).strip()
+    d = PROCESS_NOTE.sub('', d, count=1).strip()
+    return '' if d in VERDICT_WORDS else d[:170]
+
 
 
 def rel(path):
@@ -77,11 +89,16 @@ def pending_verdicts():
     return sorted(glob.glob(os.path.join(AUDIT_DIR, "verdict_*.json")))
 
 
-def _evidence(cn, ru, chapters):
-    """Сколько выровненных абзацев с ключом и примеры «оригинал / перевод»."""
+def _evidence(cn, ru, chapters, lows=None):
+    """Сколько выровненных абзацев с ключом и примеры «оригинал / перевод».
+
+    lows — fold() склейки каждой главы: быстрая проверка подстрокой до регулярки."""
     rx = source_key_rx(cn)
+    probe = source_key_probe(cn) if lows is not None else None
     occ = []
     for n, (src, tr, joined) in chapters.items():
+        if probe is not None and probe not in lows[n]:
+            continue
         if not rx.search(joined):
             continue
         for i, (ps, pr) in enumerate(zip(src, tr)):
@@ -126,7 +143,7 @@ def build(lo=None, hi=None, limit=None):
            "РУССКОЕ ИМЯ | род | категория | ключи оригинала | пояснение", ""]
     for ru, es in canon.items():
         ref.append("- %s | %s | %s | %s | %s" % (ru, es[0].get("gender") or "—", es[0].get("category", ""),
-                   "; ".join(sorted({x["cn"] for x in es})), re.sub(r"\s+", " ", es[0].get("description", ""))[:170]))
+                   "; ".join(sorted({x["cn"] for x in es})), next((d for d in (_ref_note(x.get("description")) for x in es) if d), "") or "—"))
     open(os.path.join(AUDIT_DIR, "reference.md"), "w", encoding="utf-8").write("\n".join(ref) + "\n")
 
     first = first_chapters()
@@ -135,10 +152,12 @@ def build(lo=None, hi=None, limit=None):
     open(os.path.join(AUDIT_DIR, "all_terms.md"), "w", encoding="utf-8").write("\n".join(lst) + "\n")
 
     chapters = {}
+    lows = {}  # fold() склейки оригинала — для быстрой проверки ключа
     for n in translated_chapters(lo, hi):
         al = aligned(n)
         if al:
             chapters[n] = (al[0], al[1], "\n".join(al[0]))
+            lows[n] = fold(chapters[n][2])
     shared = collections.defaultdict(list)
     for c in g.get("ru_collisions", []):
         for t in c["terms"]:
@@ -150,7 +169,7 @@ def build(lo=None, hi=None, limit=None):
                    rel(os.path.join(AUDIT_DIR, "reference.md")), rel(os.path.join(AUDIT_DIR, "all_terms.md")),
                    rel(os.path.join(AUDIT_DIR, "verdict_%02d.json" % b))), ""]
         for e in todo[start:start + BATCH]:
-            chs, lines = _evidence(e["cn"], e["ru"], chapters)
+            chs, lines = _evidence(e["cn"], e["ru"], chapters, lows)
             span = ("гл.%d–%d, %d глав" % (chs[0], chs[-1], len(chs))) if chs else "в тексте дословно не найден"
             out.append("### %s = %s" % (e["cn"], e["ru"]))
             out.append("  встречается: %s; переводчик назвал впервые в гл.%s" % (span, first.get(e["cn"], "?")))

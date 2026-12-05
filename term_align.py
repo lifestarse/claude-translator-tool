@@ -42,10 +42,10 @@ import shutil
 import sys
 import time
 
-from common import ROOT, chapter_path, load_json, read_text, ru_path, save_json, split_paragraphs, \
+from common import ROOT, chapter_path, load_json, para_bounds, read_text, ru_path, save_json, split_paragraphs, \
     validate_translation, write_text
 from lang import LANG
-from term_match import aligned, canon_rx, gender_label, source_key_rx, translated_chapters
+from term_match import aligned, canon_rx, fold, gender_label, source_key_probe, source_key_rx, translated_chapters
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -59,6 +59,9 @@ AUDITED_FILE = os.path.join(ROOT, "glossary_audit", "audited.json")
 SKIP_CATEGORIES = {"Термин", "Термин мира", "Термин мира / класс", "Ранг предмета"}
 AGENT = "namefix"
 PER_TASK = 45
+# Окно вокруг абзаца в задании: столько абзацев с каждой стороны агент читает
+# через Read offset/limit вместо всей главы — по ним видно, чья это сцена.
+WINDOW = 4
 
 
 def rel(path):
@@ -91,19 +94,23 @@ def load_rules():
 def build(lo=None, hi=None):
     rules, only = load_rules()
     chapters = {}
+    lows = {}  # fold() склейки оригинала — для быстрой проверки ключа
     for n in translated_chapters(lo, hi):
         al = aligned(n)
         if al:
             chapters[n] = (al[0], al[1], "\n".join(al[0]))
+            lows[n] = fold(chapters[n][2])
     spots = {}
     # Длинные ключи раньше: «Yamasaka Iori» закрывает «Iori» в том же абзаце.
     for cn in sorted(rules, key=len, reverse=True):
         ru, gender, note = rules[cn]
         rx, crx = source_key_rx(cn), canon_rx(ru)
+        probe = source_key_probe(cn)
         if crx is None:
             continue
         for n, (src, tr, joined) in chapters.items():
-            if (cn in only and n not in only[cn]) or not rx.search(joined):
+            if (cn in only and n not in only[cn]) or (probe is not None and probe not in lows[n]) \
+                    or not rx.search(joined):
                 continue
             for i, (ps, pr) in enumerate(zip(src, tr)):
                 if rx.search(ps) and not crx.search(pr):
@@ -126,6 +133,16 @@ def build(lo=None, hi=None):
         cur.append((n, idx))
     if cur:
         tasks.append(cur)
+    # Номера строк абзацев — только для глав с правками. Берём тот же файл, что
+    # aligned(); номера годятся, если абзацев столько же и каждый нужный абзац
+    # в этих строках совпадает с текстом задания. Иначе шапка без номеров.
+    lines_of = {}
+    for n, idx in by_ch.items():
+        tr = chapters[n][1]
+        text = read_text(ru_path(n))
+        lines, b = text.split("\n"), para_bounds(text)
+        ok = len(b) == len(tr) and all("\n".join(lines[b[i][0] - 1:b[i][1]]).strip() == tr[i] for i in idx)
+        lines_of[n] = b if ok else None
     plan = {}
     for t, chunk in enumerate(tasks, 1):
         nn = "%02d" % t
@@ -133,8 +150,15 @@ def build(lo=None, hi=None):
                "Отчёт запиши в `%s`." % rel(os.path.join(ALIGN_DIR, "fixed_%s.json" % nn)), ""]
         for n, idx in chunk:
             src, tr, _ = chapters[n]
+            bounds = lines_of[n]
             for i in idx:
-                out.append("## гл.%d ¶%d — файл %s" % (n, i + 1, rel(ru_path(n))))
+                if bounds:
+                    lo_, hi_ = bounds[i]
+                    out.append("## гл.%d ¶%d — файл %s — строка %s, окно %d–%d" % (
+                        n, i + 1, rel(ru_path(n)), lo_ if lo_ == hi_ else "%d–%d" % (lo_, hi_),
+                        bounds[max(0, i - WINDOW)][0], bounds[min(len(bounds) - 1, i + WINDOW)][1]))
+                else:
+                    out.append("## гл.%d ¶%d — файл %s" % (n, i + 1, rel(ru_path(n))))
                 for cn, ru, gender, note in spots[(n, i)]:
                     out.append("- «%s» должно быть **%s**%s%s" % (cn, ru, " (род: %s)" % gender if gender else "",
                                                                 " — %s" % note if note else ""))

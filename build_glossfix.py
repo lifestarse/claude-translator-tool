@@ -22,7 +22,7 @@ import os
 import re
 import sys
 
-from common import ROOT, chapter_path, load_json, read_text, ru_path
+from common import ROOT, chapter_path, load_json, para_bounds, read_text, ru_path
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -41,21 +41,6 @@ HEADER = """# Приведение имён к глоссарию: пакет {t
 """
 
 
-def para_bounds(text):
-    lines = text.splitlines()
-    out, start = [], None
-    for n, line in enumerate(lines, 1):
-        if line.strip():
-            if start is None:
-                start = n
-        elif start is not None:
-            out.append((start, n - 1))
-            start = None
-    if start is not None:
-        out.append((start, len(lines)))
-    return out
-
-
 def drift_targets():
     """cn с вердиктом «дрейф» или «смешанное» из drift/verdict_*.json.
 
@@ -64,13 +49,25 @@ def drift_targets():
     """
     out = []
     for path in sorted(glob.glob(os.path.join(DRIFT_DIR, "verdict_*.json"))):
-        data = load_json(path, {}) or {}
-        for v in data.get("verdicts", []) if isinstance(data, dict) else []:
+        data = load_json(path)
+        if not isinstance(data, dict) or not isinstance(data.get("verdicts"), list):
+            # Молча пропущенный файл = молча потерянные термины.
+            print("[!] %s битый — пропущен; перезапусти drift_judge_driver.py"
+                  % os.path.relpath(path, ROOT))
+            continue
+        for v in data["verdicts"]:
             if not isinstance(v, dict):
                 continue
             if v.get("verdict") in ("дрейф", "смешанное") and v.get("cn") \
                     and v["cn"] not in out:
                 out.append(v["cn"])
+    index = load_json(os.path.join(DRIFT_DIR, "judge_index.json"), []) or []
+    lost = [b["judge"] for b in index if isinstance(b, dict) and isinstance(b.get("judge"), int)
+            and not os.path.exists(os.path.join(DRIFT_DIR, "verdict_%03d.json" % b["judge"]))]
+    if lost:
+        print("[!] без вердикта пакетов: %d из %d (%s) — их термины не учтены; "
+              "перезапусти drift_judge_driver.py"
+              % (len(lost), len(index), ", ".join("%03d" % t for t in lost)))
     return out
 
 
