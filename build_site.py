@@ -481,11 +481,25 @@ def make_fb2(chapters):
 
 
 def make_epub(last):
-    for old in glob.glob(os.path.join(ROOT, "book_ru_*.epub")):
-        os.remove(old)
-    subprocess.run([sys.executable, os.path.join(ROOT, "build_epub.py"), "--max-chapter", str(last)],
-                   cwd=ROOT, check=True, capture_output=True)
-    return open(glob.glob(os.path.join(ROOT, "book_ru_*.epub"))[0], "rb").read()
+    # Путь задаётся явно. build_epub называет файл по английскому названию из
+    # BOOK.md, а здесь искали book_ru_*.epub: при заполненном «Английское»
+    # сборка падала на IndexError, не дописав index.html и files/, а в корне
+    # проекта после каждой главы оставался ещё один EPUB. Уникальное имя —
+    # чтобы параллельные слоты не затирали файл друг другу.
+    cache = os.path.join(ROOT, ".site_cache")
+    os.makedirs(cache, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix=".epub", dir=cache)
+    os.close(fd)
+    try:
+        subprocess.run([sys.executable, os.path.join(ROOT, "build_epub.py"), "--max-chapter", str(last),
+                        "--output", tmp],
+                       cwd=ROOT, check=True, capture_output=True)
+        if not os.path.getsize(tmp):
+            raise SystemExit("build_epub.py не нашёл глав до %d и EPUB не записал." % last)
+        with open(tmp, "rb") as f:
+            return f.read()
+    finally:
+        os.remove(tmp)
 
 
 # Вся книга одним документом стоила Chromium 1,35 ГБ памяти при 360 главах, и две

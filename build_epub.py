@@ -162,7 +162,7 @@ def parse_chapter_file(filepath, chapter_num):
 
     return title, body_paras
 
-def build_epub(max_chapter=None):
+def build_epub(max_chapter=None, output=None):
     if not BOOK_TITLE or not BOOK_AUTHOR:
         raise SystemExit("В BOOK.md не заполнены «Русское» название или «Автор» (SET-ME) — "
                          "без них EPUB выйдет безымянным. Впиши их как на карточке RanobeLIB.")
@@ -212,7 +212,9 @@ def build_epub(max_chapter=None):
 
     min_idx = chapters_data[0]["index"]
     max_idx = chapters_data[-1]["index"]
-    output_epub = DEFAULT_EPUB_PATTERN.format(min_idx=min_idx, max_idx=max_idx)
+    # Явный путь нужен build_site.py: имя по шаблону зависит от английского
+    # названия в BOOK.md, и угадывать его снаружи нельзя.
+    output_epub = output or DEFAULT_EPUB_PATTERN.format(min_idx=min_idx, max_idx=max_idx)
 
     # Prepare Zip archive
     with zipfile.ZipFile(output_epub, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -432,5 +434,7 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Build EPUB from Russian translated chapters.")
     parser.add_argument("--max-chapter", type=int, default=None, help="Maximum chapter index to include")
+    parser.add_argument("--output", default=None,
+                        help="куда записать EPUB (по умолчанию <слаг английского названия>_ru_<от>-<до>.epub)")
     args = parser.parse_args()
-    build_epub(max_chapter=args.max_chapter)
+    build_epub(max_chapter=args.max_chapter, output=args.output)
