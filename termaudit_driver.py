@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 
+import claims
 import llm
 from common import ROOT, load_json
 
@@ -27,6 +28,9 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 DIR = os.path.join(ROOT, "termaudit")
+# Возраст, после которого claim считается протухшим, если владельца нельзя
+# проверить по /proc (другой хост, Windows): таймаут агента + запас.
+TTL = 2700 + claims.MARGIN
 
 
 def log(slot, msg):
@@ -36,14 +40,13 @@ def log(slot, msg):
         fh.write(line + "\n")
 
 
-def claim(tag):
-    try:
-        fd = os.open(os.path.join(DIR, "task_%03d.claim" % tag),
-                     os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(fd)
-        return True
-    except FileExistsError:
-        return False
+def claim_path(tag):
+    return os.path.join(DIR, "task_%03d.claim" % tag)
+
+
+def claim(tag, say=None):
+    # Claim мёртвого процесса или оставшийся после перезагрузки снимается сам.
+    return claims.claim(claim_path(tag), TTL, say)
 
 
 def main():
@@ -63,14 +66,16 @@ def main():
     # до захвата заданий (иначе остался бы залипший .claim).
     llm.agent_cmd("проверка")
 
-    busy = 0
     for b in load_json(index_file, []):
         tag = b["task"]
         out = os.path.join(DIR, "out_%03d.json" % tag)
         if os.path.exists(out):
             continue
-        if not claim(tag):
-            busy += 1
+        if not claim(tag, lambda msg: log(args.slot, "пакет %03d: %s" % (tag, msg))):
+            continue
+        # Прежний владелец перехваченного claim мог успеть записать ответ.
+        if os.path.exists(out):
+            claims.release(claim_path(tag))
             continue
         got = None
         try:
@@ -94,11 +99,13 @@ def main():
             if got is None:
                 if os.path.exists(out):
                     os.remove(out)
-                os.remove(os.path.join(DIR, "task_%03d.claim" % tag))
+                claims.release(claim_path(tag))
     log(args.slot, "конец")
-    if busy:
-        log(args.slot, "пропущено из-за чужих .claim: %d. Если других экземпляров нет — "
-            "удали termaudit/task_*.claim" % busy)
+    if claims.busy:
+        log(args.slot, "пропущено из-за чужих живых .claim: %d (claim завершённого "
+            "процесса или после перезагрузки снимается сам; без /proc — через %d с). "
+            "Если других экземпляров точно нет — удали termaudit/task_*.claim"
+            % (claims.busy, TTL))
 
 
 if __name__ == "__main__":

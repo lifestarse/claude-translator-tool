@@ -38,19 +38,23 @@ verified against the actual paragraph here; a task is never written on a guess.
           "canon": "канон (для glossary)", "cn": "китайский термин",
           "keep_out": [58], "keep_out_why": "почему 58 не трогать"}]}]}
 
-Агента qcfix запускать по fixes/qcfix_index.json; драйвера с приёмкой и
-откатом, как у termfix, для qcfix пока нет.
+Агентов qcfix гонит драйвер с приёмкой и откатом: `python qcfix_driver.py
+--slot N`. Задание считается сделанным, когда fixes/qcfix_NNNN.done или .fail
+хранит текущий spec (отпечаток его defects); упавшие повторить:
+`python qcfix_driver.py --retry-failed`.
 
     python build_qcfix.py --check
     python build_qcfix.py --only 7 190 191
 """
 
 import argparse
+import json
 import os
 import sys
 
 from common import (
     ROOT,
+    blob_fingerprint,
     chapter_path,
     load_json,
     read_text,
@@ -280,6 +284,9 @@ def main():
         idx = task["chapter"]
         rendered[idx] = text
         paras = sorted({n for d in task["defects"] for n in d["paras"]})
+        # Тот же разбор, что у драйвера: build_chapter уже проверил, что глава
+        # есть и номера абзацев в диапазоне.
+        ru_p = split_paragraphs(read_text(ru_path(idx)))
         prepared.append({
             "index": idx,
             "fix_file": "fixes/qcfix_%04d.md" % idx,
@@ -287,6 +294,13 @@ def main():
             "keep_out": sorted({n for d in task["defects"]
                                 for n in (d.get("keep_out") or [])}),
             "kinds": sorted({d["kind"] for d in task["defects"]}),
+            # Ключ «это решение уже применено»: маркеры .done/.fail драйвера
+            # хранят его и устаревают сами, когда решение меняется.
+            "spec": blob_fingerprint(json.dumps(task["defects"], ensure_ascii=False,
+                                                sort_keys=True)),
+            # Текст абзацев к правке на момент сборки: драйвер не пустит агента
+            # на главу, где они с тех пор изменились.
+            "paras_fp": {str(n): blob_fingerprint(ru_p[n - 1]) for n in paras},
         })
 
     if problems:
@@ -319,6 +333,9 @@ def main():
     print("Заданий собрано: %d" % len(prepared))
     print("Задания в fixes/. На каждое — агент типа qcfix:")
     print('    "Файл задания: fixes/qcfix_0007.md"')
+    print("Гонять с приёмкой и откатом: python qcfix_driver.py --slot N")
+    print("Упавшие повторить (когда других экземпляров нет): "
+          "python qcfix_driver.py --retry-failed")
     print("Главам, которые получают и termfix, и qcfix, сначала termfix:")
     print("цитаты qcfix сверяются с текстом, который лежит на диске.")
 

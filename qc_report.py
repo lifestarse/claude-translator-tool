@@ -64,8 +64,10 @@ def load_verdicts():
     out, problems = [], []
     for name in sorted(os.listdir(VERDICT_DIR)):
         # .quarantined.json — вердикт уже исполнен --quarantine; глава с тех
-        # пор переводится заново, и он ей больше не указ.
-        if not name.endswith(".json") or name.endswith(".quarantined.json"):
+        # пор переводится заново, и он ей больше не указ. .superseded.json —
+        # прежний вердикт главы, отправленной build_qc.py на переспрос.
+        # Битые ответы (*.json.bad) сюда не попадают: не на .json.
+        if not name.endswith(".json") or name.endswith((".quarantined.json", ".superseded.json")):
             continue
         data = load_json(os.path.join(VERDICT_DIR, name))
         if not isinstance(data, dict):
@@ -286,7 +288,8 @@ def main():
         print("[!] Вердикт старше своего задания: %s"
               % ", ".join(str(i) for i in sorted(older)))
         print("    Задание переиздано после вердикта — номера абзацев в issues")
-        print("    могут указывать не туда. Сверить: python build_qc.py --report")
+        print("    могут указывать не туда. Сверить: python build_qc.py --report;")
+        print("    переспросить: python build_qc.py --redo --only N…")
 
     if args.detail:
         print("")

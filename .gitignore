@@ -46,6 +46,8 @@ ru_by_author/
 autorun_state*.json
 autorun_usage*.jsonl
 termfix_usage.jsonl
+qc_usage.jsonl
+qcfix_usage.jsonl
 translate_state.json
 parallel_slots.json
 .glossary.lock

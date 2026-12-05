@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+import claims
 import llm
 from common import ROOT, load_json
 
@@ -21,6 +22,9 @@ if hasattr(sys.stdout, "reconfigure"):
 
 DIR = os.path.join(ROOT, "glossmap")
 TIMEOUT = 1800  # с на пакет
+# Возраст, после которого claim считается протухшим, если владельца нельзя
+# проверить по /proc (другой хост, Windows): таймаут агента + запас.
+TTL = TIMEOUT + claims.MARGIN
 
 
 def log(slot, msg):
@@ -30,21 +34,13 @@ def log(slot, msg):
         fh.write(line + "\n")
 
 
-def claim(tag):
-    try:
-        fd = os.open(os.path.join(DIR, "task_%03d.claim" % tag),
-                     os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(fd)
-        return True
-    except FileExistsError:
-        return False
+def claim(tag, say=None):
+    # Claim мёртвого процесса или оставшийся после перезагрузки снимается сам.
+    return claims.claim(os.path.join(DIR, "task_%03d.claim" % tag), TTL, say)
 
 
 def unclaim(tag):
-    try:
-        os.remove(os.path.join(DIR, "task_%03d.claim" % tag))
-    except OSError:
-        pass
+    claims.release(os.path.join(DIR, "task_%03d.claim" % tag))
 
 
 def entries_in(out):
@@ -58,8 +54,10 @@ def entries_in(out):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--slot", default="0")
+    # Флаг оставлен, чтобы не ломать готовые командные строки и запускалки.
     ap.add_argument("--reclaim-stale", action="store_true",
-                    help="снять .claim старше таймаута без ответа (после Ctrl+C/падения)")
+                    help="больше не нужен: claim завершённого процесса или после "
+                         "перезагрузки снимается автоматически")
     args = ap.parse_args()
 
     # Нет claude у профиля, которому он нужен, — llm остановит запуск здесь,
@@ -74,16 +72,15 @@ def main():
     for b in load_json(index, []):
         tag = b["task"]
         out = os.path.join(DIR, "out_%03d.json" % tag)
-        claim_path = os.path.join(DIR, "task_%03d.claim" % tag)
         # Валидный ответ мог дописать и осиротевший агент после таймаута —
         # его не выдаём повторно.
         if entries_in(out) is not None:
             continue
-        if args.reclaim_stale and os.path.exists(claim_path) \
-                and time.time() - os.path.getmtime(claim_path) > TIMEOUT:
-            log(args.slot, "пакет %03d: снимаю протухший claim" % tag)
+        if not claim(tag, lambda msg: log(args.slot, "пакет %03d: %s" % (tag, msg))):
+            continue
+        # Прежний владелец перехваченного claim мог успеть записать годный ответ.
+        if entries_in(out) is not None:
             unclaim(tag)
-        if not claim(tag):
             continue
         if os.path.exists(out):
             # Битый ответ прошлой попытки иначе блокировал пакет навсегда.
@@ -111,6 +108,8 @@ def main():
             continue
         log(args.slot, "пакет %03d: записей %d" % (tag, got))
     log(args.slot, "конец")
+    if claims.busy:
+        log(args.slot, "пропущено из-за чужих живых .claim: %d" % claims.busy)
 
 
 if __name__ == "__main__":

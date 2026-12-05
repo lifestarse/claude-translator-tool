@@ -680,6 +680,26 @@ def verdict_path(idx):
     return os.path.join(VERDICT_DIR, "qc_%04d.json" % idx)
 
 
+def retire_for_rejudge(idx):
+    """Отложить прежний вердикт главы, которую судят заново. True — если он был.
+
+    Без этого qc_driver счёл бы главу сделанной и --redo не переспросил бы её.
+    Вердикт уходит в qc_NNNN.superseded.json (перезапись прежнего такого же
+    допустима, как у --quarantine); залипший .claim снимается всегда. Правило
+    то же, что у termfix.py: не запускать сборку, пока работают слоты qc_driver.
+    """
+    moved = False
+    path = verdict_path(idx)
+    if os.path.exists(path):
+        os.replace(path, os.path.join(VERDICT_DIR, "qc_%04d.superseded.json" % idx))
+        moved = True
+    try:
+        os.remove(os.path.join(QC_DIR, "qc_%04d.claim" % idx))
+    except OSError:
+        pass
+    return moved
+
+
 def task_fingerprint(idx, terms, hits=None):
     """Fingerprint of the three real inputs of a task. Does not render the task.
 
@@ -864,7 +884,9 @@ def load_verdict_map():
     if not os.path.isdir(VERDICT_DIR):
         return out
     for name in sorted(os.listdir(VERDICT_DIR)):
-        if not name.endswith(".json"):
+        # Исполненные (--quarantine) и отложенные на переспрос вердикты — не
+        # текущие: qc_0005.superseded.json идёт после qc_0005.json и затёр бы его.
+        if not name.endswith(".json") or name.endswith((".quarantined.json", ".superseded.json")):
             continue
         d = load_json(os.path.join(VERDICT_DIR, name))
         if isinstance(d, dict):
@@ -1134,6 +1156,11 @@ def main():
         return
 
     os.makedirs(VERDICT_DIR, exist_ok=True)
+    # Вердикт есть только у глав, пришедших через --redo/--redo-stale: их
+    # судят заново, и прежний вердикт откладывается, иначе драйвер их пропустит.
+    retired = sum(1 for a, _ in chosen if retire_for_rejudge(a["index"]))
+    if retired:
+        print("[i] Прежних вердиктов отложено в *.superseded.json: %d" % retired)
     prepared = [write_task(a, picked_by, run, df) for a, picked_by in chosen]
     save_json(os.path.join(QC_DIR, "index.json"), prepared)
 

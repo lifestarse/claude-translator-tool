@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 
+import claims
 import llm
 from common import ROOT, load_json
 
@@ -21,6 +22,9 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 DRIFT_DIR = os.path.join(ROOT, "drift")
+# Возраст, после которого claim считается протухшим, если владельца нельзя
+# проверить по /proc (другой хост, Windows): таймаут агента + запас.
+TTL = 1200 + claims.MARGIN
 
 
 def log(slot, msg):
@@ -30,21 +34,29 @@ def log(slot, msg):
         fh.write(line + "\n")
 
 
-def claim(tag):
-    try:
-        fd = os.open(os.path.join(DRIFT_DIR, "judge_%03d.claim" % tag),
-                     os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(fd)
-        return True
-    except FileExistsError:
-        return False
+def claim(tag, say=None):
+    # Claim мёртвого процесса или оставшийся после перезагрузки снимается сам.
+    return claims.claim(os.path.join(DRIFT_DIR, "judge_%03d.claim" % tag), TTL, say)
 
 
 def unclaim(tag):
+    claims.release(os.path.join(DRIFT_DIR, "judge_%03d.claim" % tag))
+
+
+def verdicts_in(path):
+    """Число вердиктов в ответе, или None, если ответа нет, он битый или пустой."""
     try:
-        os.remove(os.path.join(DRIFT_DIR, "judge_%03d.claim" % tag))
-    except OSError:
-        pass
+        with open(path, encoding="utf-8") as fh:
+            v = json.load(fh)["verdicts"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return len(v) if isinstance(v, list) and v else None
+
+
+def bad_path(tag):
+    # Не на .json: build_glossfix читает verdict_*.json. Новый раунд
+    # build_drift_judge удаляет и его (чистит всё на verdict_).
+    return os.path.join(DRIFT_DIR, "verdict_%03d.json.bad" % tag)
 
 
 def main():
@@ -58,8 +70,18 @@ def main():
     for b in load_json(os.path.join(DRIFT_DIR, "judge_index.json"), []):
         tag = b["judge"]
         verdict = os.path.join(DRIFT_DIR, "verdict_%03d.json" % tag)
-        if os.path.exists(verdict) or not claim(tag):
+        if verdicts_in(verdict) is not None:   # годный, в том числе дописанный осиротевшим агентом после таймаута
             continue
+        if not claim(tag, lambda msg: log(args.slot, "пакет %03d: %s" % (tag, msg))):
+            continue
+        # Между проверкой и захватом другой слот (или прежний владелец
+        # перехваченного claim) мог дописать годный вердикт: его не трогаем.
+        if verdicts_in(verdict) is not None:
+            unclaim(tag)
+            continue
+        if os.path.exists(verdict):
+            # Битый ответ прошлой попытки иначе блокировал пакет навсегда.
+            os.replace(verdict, bad_path(tag))
         try:
             proc = subprocess.run(
                 llm.agent_cmd("Файл задания: drift/judge_%03d.md" % tag, "glossjudge", "sonnet"),
@@ -71,14 +93,18 @@ def main():
             log(args.slot, "пакет %03d: таймаут, будет повтор" % tag)
             unclaim(tag)
             continue
-        try:
-            got = len(json.load(open(verdict, encoding="utf-8"))["verdicts"])
-            log(args.slot, "пакет %03d: вердиктов %d" % (tag, got))
-        except (OSError, ValueError, KeyError):
+        got = verdicts_in(verdict)
+        if got is None:
             log(args.slot, "пакет %03d: вердикт не записан или битый (код агента %s: %s)"
                 % (tag, proc.returncode, (proc.stderr or proc.stdout or "").strip()[-160:]))
+            if os.path.exists(verdict):
+                os.replace(verdict, bad_path(tag))
             unclaim(tag)
+        else:
+            log(args.slot, "пакет %03d: вердиктов %d" % (tag, got))
     log(args.slot, "конец")
+    if claims.busy:
+        log(args.slot, "пропущено из-за чужих живых .claim: %d" % claims.busy)
 
 
 if __name__ == "__main__":
