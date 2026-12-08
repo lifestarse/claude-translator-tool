@@ -34,6 +34,12 @@ qc_batches/*
 !qc_batches/.gitkeep
 qc_verdicts/*
 !qc_verdicts/.gitkeep
+# Манга: рабочие файлы и готовые страницы (страницы оригинала — в sources/)
+manga/*
+!manga/.gitkeep
+manga_ru/*
+!manga_ru/.gitkeep
+.venv/
 # Каталог и снимки скачивания — тоже данные тайтла (excluded_chapters.json
 # ведётся руками и коммитится)
 catalog.json

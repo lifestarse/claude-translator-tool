@@ -36,6 +36,7 @@ from common import (
 )
 from termfix import load_fixes, scan
 import author_numbers  # noqa: E402
+from lang import IS_MANGA  # noqa: E402
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -201,6 +202,8 @@ def main():
                          % (idx, m.group(1), label))
         elif TITLE_SPECIAL_RE.match(head):
             pass
+        elif IS_MANGA and re.fullmatch(r"Глав[аы] \d+(?:-\d+)?", head.strip()):
+            pass    # у главы манги названия часто нет вовсе: «第1話» → «Глава 1»
         else:
             warn("заголовок", "гл.%04d: «%s»" % (idx, head[:60]))
 

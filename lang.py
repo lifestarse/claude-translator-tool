@@ -547,6 +547,16 @@ def load():
 
 LANG = load()
 
+# Формат тайтла: новелла (текст) или манга (страницы-картинки, manga.py).
+# У манги абзац = облачко, поэтому всё, что склеивает или дробит абзацы
+# (склейка разрезанных фраз, оформление реплик), для неё выключено:
+# номер абзаца — это номер облачка на странице.
+MANGA_WORDS = ("манг", "манх", "маньх", "комикс", "вебтун", "manga", "manhwa", "manhua",
+               "comic", "webtoon")
+BOOK_FORMAT = ((os.environ.get("TRANSLATOR_FORMAT") or _book_field("Формат") or "новелла")
+               .strip().lower())
+IS_MANGA = BOOK_FORMAT.startswith(MANGA_WORDS)
+
 
 def _measure():
     from common import CHAPTERS_DIR, chapter_path, read_text, ru_path

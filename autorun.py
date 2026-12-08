@@ -45,6 +45,7 @@ import time
 import finalize
 import glossary_audit
 import llm
+from lang import IS_MANGA
 from tools import merge_broken_paragraphs as merger
 from common import (
     RU_DIR,
@@ -1421,6 +1422,12 @@ def main():
             # вывод — в .site_cache/build_site.log.
             _site["dirty"] = True
             site_build(site_cap(queue, n))
+            # Манга: перевод сразу вписывается в страницы (manga_ru/), замечания —
+            # в manga/chapter_NNNN/review.html. Сбой отрисовки перевод не останавливает.
+            if IS_MANGA:
+                rc, out = run_py("manga.py", "render", "--only", str(idx), allow_fail=True)
+                if rc == 0 and out.strip():
+                    log("    " + out.strip().splitlines()[-1])
             ok_count += 1
             elapsed = (time.time() - started) / 60
             log("    готово | %s | всего %d, %.0f мин, ~%.1f мин/глава"

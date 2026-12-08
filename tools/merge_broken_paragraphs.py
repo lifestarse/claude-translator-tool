@@ -38,7 +38,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from lang import LANG  # noqa: E402
+from lang import IS_MANGA, LANG  # noqa: E402
 from common import (  # noqa: E402
     RU_DIR,
     chapter_path,
@@ -131,6 +131,10 @@ def _merge(paras, breaks, sep):
 
 def fix_chapter(idx, apply=False):
     """(число склеек, пояснение). При apply=True пишет обе стороны."""
+    # У манги абзац — облачко: фраза, продолженная в соседнем облачке, так и
+    # задумана, а склейка сдвинула бы номера облачков на странице.
+    if IS_MANGA:
+        return 0, "манга: облачка не склеиваются"
     src_file, ru_file = chapter_path(idx), ru_path(idx)
     if not (os.path.exists(src_file) and os.path.exists(ru_file)):
         return 0, "нет оригинала или перевода"

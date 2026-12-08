@@ -17,6 +17,7 @@ Write, Edit, Bash, Grep, Glob. Файловые инструменты рабо�
 """
 
 import argparse
+import base64
 import fnmatch
 import glob as globlib
 import json
@@ -71,7 +72,8 @@ HARNESS = """
 
 TOOL_SPECS = {
     "Read": ("Прочитать текстовый файл. Возвращает строки с номерами. Для длинного "
-             "файла приходит частями: в конце ответа сказано, с какого offset читать дальше.",
+             "файла приходит частями: в конце ответа сказано, с какого offset читать дальше. "
+             "Картинку (png, jpg, webp) показывает целиком.",
              {"file_path": ("string", "путь к файлу"),
               "offset": ("integer", "номер первой строки, с 1"),
               "limit": ("integer", "сколько строк прочитать")}, ["file_path"]),
@@ -180,8 +182,36 @@ def clip(text):
     return text
 
 
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".webp": "image/webp", ".gif": "image/gif"}
+
+
+class ImageResult(str):
+    """Ответ Read на картинку. Сама картинка не помещается в сообщение
+    инструмента (у OpenAI-совместимых API там только текст), поэтому run()
+    прикладывает её следом отдельным сообщением пользователя."""
+
+    def __new__(cls, path, rel):
+        obj = str.__new__(cls, "картинка %s — приложена следующим сообщением" % rel)
+        obj.path, obj.rel = path, rel
+        return obj
+
+
+def image_message(results):
+    parts = []
+    for r in results:
+        with open(r.path, "rb") as f:
+            data = base64.b64encode(f.read()).decode("ascii")
+        mime = IMAGE_TYPES[os.path.splitext(r.path)[1].lower()]
+        parts.append({"type": "text", "text": "Картинка из Read: %s" % r.rel})
+        parts.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, data)}})
+    return {"role": "user", "content": parts}
+
+
 def tool_read(a):
     path = safe_path(a["file_path"])
+    if os.path.splitext(path)[1].lower() in IMAGE_TYPES:
+        return ImageResult(path, a["file_path"])
     with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.read().split("\n")
     if lines and lines[-1] == "":
@@ -467,11 +497,18 @@ def run(prompt, agent, model, p, usage):
         if keep["content"] is None:
             keep["content"] = ""
         messages.append(keep)
+        images = []
         for call in calls:
             fn = call.get("function") or {}
             result = run_tool(fn.get("name", ""), fn.get("arguments"), tool_names)
+            if isinstance(result, ImageResult):
+                images.append(result)
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
-                             "content": result})
+                             "content": str(result)})
+        # Картинки (manga-reader) — после всех ответов инструментов: между
+        # вызовом и его ответом провайдер чужих сообщений не допускает.
+        if images:
+            messages.append(image_message(images))
     raise MaxTurnsError("агент не закончил за %d шагов" % MAX_TURNS)
 
 

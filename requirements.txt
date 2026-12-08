@@ -22,3 +22,11 @@ janome          # ja
 
 # build_site.py — PDF книги склеивается из частей (Chromium ищется сам, см. CHROME_PATH)
 pypdf
+
+# manga.py — перевод манги (поиск облачков, стирание, вписывание)
+opencv-python-headless
+pillow
+numpy
+# необязательно: LaMa — чище стирает текст поверх рисунка (тянет torch;
+# на видеокарте быстро, на процессоре медленно)
+# simple-lama-inpainting

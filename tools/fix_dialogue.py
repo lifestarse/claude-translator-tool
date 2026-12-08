@@ -62,6 +62,11 @@ def main():
     ap = argparse.ArgumentParser(description="Единое оформление прямой речи")
     ap.add_argument("--apply", action="store_true")
     args = ap.parse_args()
+    from lang import IS_MANGA
+    if IS_MANGA:
+        # В облачке реплика без тире: облачко само показывает, что это речь.
+        print("Формат тайтла — манга: реплики в облачках оформляются без тире, правка не нужна.")
+        return
     total = chapters = shown = 0
     for f in sorted(os.listdir(CHAPTERS_DIR)):
         if not (f.startswith("chapter_") and f.endswith(".txt")):

@@ -21,6 +21,7 @@ import os
 import re
 import sys
 
+from lang import IS_MANGA
 from common import (
     CATALOG_FILE,
     CHAPTERS_DIR,
@@ -69,6 +70,15 @@ TEMPLATE = """# Задание: перевести главу {idx:04d}
 
 {source}
 """
+
+
+def manga_block(idx):
+    """Подсказки к облачкам манги: кто говорит, какой это текст. manga.py ocr
+    пишет их рядом со страницами; у новеллы блока нет."""
+    if not IS_MANGA:
+        return ""
+    path = os.path.join(ROOT, "manga", "chapter_%04d" % idx, "context.md")
+    return read_text(path).strip() + "\n\n" if os.path.exists(path) else ""
 
 
 def arc_title_block(idx, terms=()):
@@ -244,7 +254,8 @@ def main():
                 idx=idx,
                 out_path="ru/chapter_%04d.txt" % idx,
                 paragraphs=paragraphs,
-                glossary_block=arc_title_block(idx, terms) + glossary_block(hits, pronoun_rules),
+                glossary_block=(manga_block(idx) + arc_title_block(idx, terms)
+                                + glossary_block(hits, pronoun_rules)),
                 source=source,
             ),
         )
