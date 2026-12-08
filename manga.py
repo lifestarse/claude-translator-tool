@@ -72,6 +72,7 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 BATCH = 6             # листов на один вызов агента: ~1,6 тыс. токенов картинки на лист
 READ_TIMEOUT = 1800
 KINDS = ("speech", "thought", "caption", "sign", "sfx", "other")
+UNREADABLE_RE = re.compile(r"\s*\[\?\]\s*")   # пометка агента «здесь неразборчиво»
 CHAPTER_HEAD = {"zh": "第%d章", "ja": "第%d話", "ko": "%d화"}
 
 
@@ -220,6 +221,85 @@ def cmd_import(args):
 # ocr
 # --------------------------------------------------------------------------
 
+class Strip(object):
+    """Страницы вебтуна как одна лента: источник нарезал её по высоте, не
+    глядя на облачка, и реплика рвётся между файлами. Лента собирается по
+    кускам — вся глава в памяти не держится (118 страниц 720×1100 — это
+    почти 300 МБ), — а результат раскладывается обратно по тем же файлам.
+    """
+
+    def __init__(self, m, folder, pages):
+        self.m, self.folder, self.pages = m, folder, pages
+        self.heights, self.offsets, y = [], [], 0
+        from PIL import Image
+        for p in pages:
+            with Image.open(os.path.join(folder, p)) as im:
+                w, h = im.size
+            self.offsets.append(y)
+            self.heights.append(h)
+            y += h
+        self.h, self.w = y, w
+        self.cache, self.dirty = {}, set()
+
+    def _page(self, k):
+        if k not in self.cache:
+            self.cache[k] = self.m.load_rgb(os.path.join(self.folder, self.pages[k]))
+        return self.cache[k]
+
+    def _span(self, y0, y1):
+        for k, (off, h) in enumerate(zip(self.offsets, self.heights)):
+            a, b = max(y0, off), min(y1, off + h)
+            if a < b:
+                yield k, a - off, b - off, a - y0
+
+    def get(self, y0, y1):
+        import numpy as np
+        return np.concatenate([self._page(k)[a:b] for k, a, b, _ in self._span(y0, y1)], axis=0)
+
+    def put(self, y0, arr):
+        for k, a, b, at in self._span(y0, y0 + arr.shape[0]):
+            self._page(k)[a:b] = arr[at:at + b - a]
+            self.dirty.add(k)
+
+    def page_at(self, y):
+        for k, (off, h) in enumerate(zip(self.offsets, self.heights)):
+            if off <= y < off + h:
+                return self.pages[k]
+        return self.pages[-1]
+
+    def flush(self, below, save):
+        """Отдать save(k, rgb) страницы, целиком лежащие выше y=below, и забыть их."""
+        for k in sorted(self.cache):
+            if self.offsets[k] + self.heights[k] <= below:
+                save(k, self.cache.pop(k))
+
+
+def is_strip(idx):
+    """Глава — лента вебтуна? Строка BOOK.md «Лента (вебтун)» важнее; без неё —
+    по страницам: все одной ширины и больше четверти стыков режут рисунок
+    (у манги стык страниц — белое поле)."""
+    field = _book_field("Лента").lower()
+    if field.startswith(("да", "yes")):
+        return True
+    if field.startswith(("нет", "no")):
+        return False
+    pages = src_pages(idx)
+    if len(pages) < 3:
+        return False
+    m = cv()
+    folder = os.path.join(SRC_DIR, "chapter_%04d" % idx)
+    widths, cuts, prev = set(), 0, None
+    for p in pages:
+        g = m.cv2.cvtColor(m.load_rgb(os.path.join(folder, p)), m.cv2.COLOR_RGB2GRAY)
+        widths.add(g.shape[1])
+        if len(widths) > 1:
+            return False
+        if prev is not None and max(float(prev.std()), float(g[0].std())) > 12:
+            cuts += 1
+        prev = g[-1]
+    return cuts > (len(pages) - 1) * 0.25
+
+
 def build_sheets(idx):
     """Листы главы, кандидаты и картинки для агента. Кэш — sheets.json."""
     m = cv()
@@ -228,6 +308,8 @@ def build_sheets(idx):
     if cached:
         return cached
     os.makedirs(work(idx, "sheets"), exist_ok=True)
+    if is_strip(idx):
+        return _build_strip_sheets(idx, m, path)
     out, n = [], 0
     for page in src_pages(idx):
         rgb = m.load_rgb(os.path.join(SRC_DIR, "chapter_%04d" % idx, page))
@@ -243,6 +325,30 @@ def build_sheets(idx):
             out.append({"sheet": sid, "page": page, "y0": int(y0), "y1": int(y1), "w": int(w),
                         "image": os.path.relpath(img, ROOT).replace(os.sep, "/"),
                         "scale": scale, "cands": cands})
+    save_json(path, out)
+    return out
+
+
+def _build_strip_sheets(idx, m, path):
+    """Листы ленты: y0/y1 — в координатах ленты, page — страница, где лист начинается."""
+    import numpy as np
+    strip = Strip(m, os.path.join(SRC_DIR, "chapter_%04d" % idx), src_pages(idx))
+    prof = []
+    for k in range(len(strip.pages)):
+        prof.append(m.row_profile(m.cv2.cvtColor(strip._page(k), m.cv2.COLOR_RGB2GRAY)))
+        strip.cache.pop(k)
+    cuts = m.cut_rows(np.concatenate(prof), strip.h, strip.w)
+    out = []
+    for n, (y0, y1) in enumerate(cuts, 1):
+        sid = "s%03d" % n
+        sub = strip.get(y0, y1)
+        cands = m.detect(sub)
+        img = work(idx, "sheets", sid + ".png")
+        scale = m.overlay(sub, cands, img)
+        out.append({"sheet": sid, "page": strip.page_at(y0), "strip": True,
+                    "y0": int(y0), "y1": int(y1), "w": int(strip.w),
+                    "image": rel(img), "scale": scale, "cands": cands})
+        strip.flush(y1, lambda k, rgb: None)
     save_json(path, out)
     return out
 
@@ -366,11 +472,18 @@ def merge_reads(idx, sheets, reads):
         for s in data.get("sheets") or []:
             by_sheet[s.get("sheet")] = s
     bubbles = []
+    strip = None
+    if any(s.get("strip") for s in sheets):
+        strip = Strip(m, os.path.join(SRC_DIR, "chapter_%04d" % idx), src_pages(idx))
     for s in sheets:
         got = by_sheet.get(s["sheet"]) or {}
         cands = {c["id"]: c["box"] for c in s["cands"]}
         h = s["y1"] - s["y0"]
         for it in got.get("items") or []:
+            # Целиком неразборчивое («[?]», «[?]!») — переводить и вписывать
+            # нечего: на странице остаётся оригинал.
+            if not UNREADABLE_RE.sub("", it.get("src") or "").strip(" .,!?…~-—"):
+                continue
             if it.get("cand"):
                 box = m.merge_boxes([cands[c] for c in it["cand"]])
             else:
@@ -379,7 +492,8 @@ def merge_reads(idx, sheets, reads):
             box = [int(round(box[0])), int(round(box[1])) + s["y0"],
                    int(round(box[2])), int(round(box[3])) + s["y0"]]
             src = " ".join((it.get("src") or "").split())
-            bubbles.append({"n": len(bubbles) + 1, "page": s["page"], "sheet": s["sheet"],
+            page = strip.page_at((box[1] + box[3]) // 2) if strip else s["page"]
+            bubbles.append({"n": len(bubbles) + 1, "page": page, "sheet": s["sheet"],
                             "box": box, "kind": it.get("kind") or "speech",
                             "speaker": (it.get("speaker") or "").strip(),
                             "ruby": (it.get("ruby") or "").strip(),
@@ -499,25 +613,86 @@ def cmd_render(args):
             title = ""
         out_dir = os.path.join(OUT_DIR, "chapter_%04d" % idx)
         os.makedirs(out_dir, exist_ok=True)
-        notes = []
-        for page in src_pages(idx):
-            src = os.path.join(SRC_DIR, "chapter_%04d" % idx, page)
-            dst = os.path.join(out_dir, page)
-            items = [b for b in bubbles if b["page"] == page]
-            if not items:
-                shutil.copyfile(src, dst)
-                continue
-            rgb = m.load_rgb(src)
-            out, page_notes = ts.page(rgb, items)
-            m.save_rgb(out, dst, like=src)
-            for nt in page_notes:
-                nt["page"] = page
-            notes += page_notes
+        # «[?]» агента на страницу не попадает: от «БУ[?]» остаётся «БУ»,
+        # а пустое — не вписывается вовсе.
+        items_all = []
+        for b in bubbles:
+            it = dict(b)
+            it["ru"] = re.sub(r"\s{2,}", " ", UNREADABLE_RE.sub(" ", b.get("ru") or "")).strip()
+            if not it["ru"].strip(" .,!?…~-—"):
+                it["ru"] = ""
+            items_all.append(it)
+        if any(s.get("strip") for s in data.get("sheets") or []):
+            notes = _render_strip(idx, m, ts, data["sheets"], items_all, out_dir)
+        else:
+            notes = _render_pages(idx, m, ts, items_all, out_dir)
         save_json(work(idx, "bubbles.json"), data)
         save_json(work(idx, "render_notes.json"), notes)
-        write_review(idx, title, bubbles, notes)
+        write_review(idx, title, items_all, notes)
         print("гл.%04d: %d стр. → %s, замечаний %d, проверка: %s"
-              % (idx, len(src_pages(idx)), rel(out_dir), len(notes), rel(work(idx, "review.html"))))
+              % (idx, len(os.listdir(out_dir)), rel(out_dir), len(notes), rel(work(idx, "review.html"))))
+
+
+STRIP_CHUNK = 12000   # высота куска готовой ленты: webp не берёт выше 16383 точек
+
+
+def _render_strip(idx, m, ts, sheets, bubbles, out_dir):
+    """Лента: каждый лист вписывается целиком (разрез — по пустой полосе, облачко
+    не делится). Готовая лента пишется кусками до STRIP_CHUNK точек, разрезы —
+    только по границам листов: в читалке в режиме вебтуна это сплошная лента.
+    Страницы источника (нарезанные по высоте как попало) не восстанавливаются."""
+    import numpy as np
+    folder = os.path.join(SRC_DIR, "chapter_%04d" % idx)
+    strip = Strip(m, folder, src_pages(idx))
+    ext = os.path.splitext(strip.pages[0])[1].lower() or ".png"
+    for f in os.listdir(out_dir):
+        os.remove(os.path.join(out_dir, f))
+    notes, chunk, num = [], [], 0
+    by_n = {b["n"]: b for b in bubbles}
+
+    def write():
+        nonlocal chunk, num
+        if chunk:
+            num += 1
+            m.save_rgb(np.concatenate(chunk, axis=0), os.path.join(out_dir, "%03d%s" % (num, ext)))
+            chunk = []
+
+    for s in sheets:
+        y0, y1 = s["y0"], s["y1"]
+        part = strip.get(y0, y1)
+        items = [dict(b, box=[b["box"][0], b["box"][1] - y0, b["box"][2], b["box"][3] - y0])
+                 for b in bubbles if b["sheet"] == s["sheet"]]
+        if items:
+            part, sheet_notes = ts.page(part, items)
+            notes += sheet_notes
+        if chunk and sum(c.shape[0] for c in chunk) + part.shape[0] > STRIP_CHUNK:
+            write()
+        chunk.append(part)
+        for nt in notes:
+            nt.setdefault("page", "%03d%s" % (num + 1, ext))
+        for it in items:
+            by_n[it["n"]]["out"] = "%03d%s" % (num + 1, ext)
+        strip.flush(y1, lambda k, rgb: None)
+    write()
+    return notes
+
+
+def _render_pages(idx, m, ts, bubbles, out_dir):
+    """Обычная манга: страница за страницей."""
+    notes = []
+    for page in src_pages(idx):
+        src = os.path.join(SRC_DIR, "chapter_%04d" % idx, page)
+        dst = os.path.join(out_dir, page)
+        items = [b for b in bubbles if b["page"] == page]
+        if not items:
+            shutil.copyfile(src, dst)
+            continue
+        out, page_notes = ts.page(m.load_rgb(src), items)
+        m.save_rgb(out, dst, like=src)
+        for nt in page_notes:
+            nt["page"] = page
+        notes += page_notes
+    return notes
 
 
 def write_review(idx, title, bubbles, notes):
@@ -536,11 +711,22 @@ def write_review(idx, title, bubbles, notes):
            "<h1>Глава %04d. %s</h1>" % (idx, html.escape(title)),
            "<p>Облачков: %d, замечаний: %d. Жёлтым — что стоит проверить глазами.</p>"
            % (len(bubbles), len(notes))]
-    for page in src_pages(idx):
-        items = [b for b in bubbles if b["page"] == page]
-        out.append("<div class=pg><h3>Стр. %s</h3><div class=two>" % html.escape(page))
-        out.append("<img loading=lazy src='%ssources/manga/chapter_%04d/%s'>" % (up, idx, page))
-        out.append("<img loading=lazy src='%smanga_ru/chapter_%04d/%s'></div>" % (up, idx, page))
+    strip = any(b.get("out") for b in bubbles)
+    pages = (sorted(os.listdir(os.path.join(OUT_DIR, "chapter_%04d" % idx)), key=natural_key)
+             if strip else src_pages(idx))
+    for page in pages:
+        if strip:
+            # Лента: куски результата не совпадают со страницами источника —
+            # только результат, оригинал облачка — в таблице.
+            items = [b for b in bubbles if b.get("out") == page]
+            out.append("<div class=pg><h3>Кусок ленты %s</h3>" % html.escape(page))
+            out.append("<img loading=lazy style='max-width:720px;width:100%%' "
+                       "src='%smanga_ru/chapter_%04d/%s'>" % (up, idx, page))
+        else:
+            items = [b for b in bubbles if b["page"] == page]
+            out.append("<div class=pg><h3>Стр. %s</h3><div class=two>" % html.escape(page))
+            out.append("<img loading=lazy src='%ssources/manga/chapter_%04d/%s'>" % (up, idx, page))
+            out.append("<img loading=lazy src='%smanga_ru/chapter_%04d/%s'></div>" % (up, idx, page))
         if items:
             out.append("<table>")
             for b in items:

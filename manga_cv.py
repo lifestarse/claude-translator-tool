@@ -35,6 +35,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 FONT_DIR = os.path.join(ROOT, "fonts", "manga")
 FONT_REGULAR = os.path.join(FONT_DIR, "Pangolin-Regular.ttf")
 FONT_LOUD = os.path.join(FONT_DIR, "RubikMonoOne-Regular.ttf")
+FONT_SANS = os.path.join(FONT_DIR, "PTSans-Bold.ttf")    # надписи, подписи, экраны
 FONT_FALLBACK = "DejaVuSans.ttf"     # есть почти везде; Pillow найдёт сам
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
@@ -45,6 +46,9 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 SHEET_RATIO = 1.6
 SPLIT_FROM = 2.2           # страница выше 2.2 ширин — это лента, а не страница
 
+# Кегль перевода к высоте строки оригинала: у кириллицы строчные ниже
+# знака хангыля или иероглифа, и тем же кеглем перевод выглядит мельче.
+STYLE_SIZE = 1.2
 BRIGHT = 205               # порог «белого» фона облачка (из 255)
 KINDS = ("speech", "thought", "caption", "sign", "sfx", "other")
 
@@ -83,14 +87,28 @@ def sheets(h, w, gray=None):
     """
     if h <= w * SPLIT_FROM or gray is None:
         return [(0, h)]
+    return cut_rows(gray.std(axis=1), h, w)
+
+
+def row_profile(gray):
+    """Разброс яркости по строкам — по нему ищутся пустые полосы между панелями."""
+    return gray.std(axis=1)
+
+
+def cut_rows(row_std, h, w):
+    """[(y0, y1)] — разрезы ленты высотой h по профилю строк row_std."""
     target = int(w * SHEET_RATIO)
-    row_std = gray.std(axis=1)
     out, y0 = [], 0
     while h - y0 > target * 1.25:
-        lo, hi = y0 + int(target * 0.6), min(y0 + int(target * 1.15), h - 1)
-        window = row_std[lo:hi]
-        # Самая ровная строка; среди одинаково ровных — ближе к цели.
-        best = int(np.argmin(window + np.abs(np.arange(lo, hi) - (y0 + target)) * 1e-3))
+        # Самая ровная строка; среди одинаково ровных — ближе к цели. Нет
+        # ровной рядом с целью — ищем шире: лист выйдет короче или длиннее,
+        # зато разрез не пройдёт через облачко.
+        for a, b in ((0.6, 1.15), (0.35, 1.6)):
+            lo, hi = y0 + int(target * a), min(y0 + int(target * b), h - 1)
+            window = row_std[lo:hi]
+            best = int(np.argmin(window + np.abs(np.arange(lo, hi) - (y0 + target)) * 1e-3))
+            if window[best] < 6:
+                break
         cut = lo + best
         out.append((y0, cut))
         y0 = cut
@@ -373,6 +391,157 @@ def inpainter(kind="auto"):
     return telea
 
 
+def text_threshold(core):
+    """(порог, светлые ли буквы) для рамки текста.
+
+    Буквы — меньшинство пикселей рамки. Порог — по самим буквам, а не Оцу:
+    ореол, свечение, обводка и водяной знак бледнее букв, а по Оцу они тоже
+    «текст» — тянут рамку за собой и уходят в стирание вместе с рисунком."""
+    thr, _ = cv2.threshold(core, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    light = _polarity(core, thr)
+    vals = core[core > thr] if light else core[core <= thr]
+    if len(vals):
+        med = float(np.median(vals))
+        thr = max(thr, med * 0.75) if light else min(thr, med + (255 - med) * 0.3)
+    return thr, light
+
+
+def _polarity(core, thr):
+    """Светлые ли буквы. Решает форма пятен, а не их доля: в широкой рамке
+    вокруг узкой колонки текста рисунка больше, чем букв, и «меньшинство
+    пикселей» указывает на рисунок. Из двух полярностей берём ту, где
+    больше пятен, похожих на знаки."""
+    best, light = -1.0, (core > thr).mean() < 0.5
+    for lt in (True, False):
+        t = ((core > thr) if lt else (core <= thr)).astype(np.uint8)
+        _n, _l, st, _ = cv2.connectedComponentsWithStats(t, 8)
+        hs = [ch for _x, _y, cw, ch, _a in st[1:] if 6 <= ch <= core.shape[0] * 0.9]
+        if not hs:
+            continue
+        g = float(np.percentile(hs, 75))
+        good = sum(a for _x, _y, cw, ch, a in st[1:] if ch >= 6 and glyph_kind(cw, ch, a, g))
+        score = good / float(t.sum() + 1)
+        if score > best + 0.02:
+            best, light = score, lt
+    return light
+
+
+def glyph_kind(cw, ch, area, g, loose=False):
+    """'g' — знак (или его часть), 'p' — точка/запятая, None — не текст.
+
+    Тонкое пятно — буква, только если оно плотное («ㅣ», «!»): диагональная
+    игла свечения или штрих рисунка того же размера заполняет свою рамку
+    наполовину."""
+    fill = area / float(max(cw * ch, 1))
+    lo, hi = (0.3, 1.5) if loose else (0.5, 1.35)
+    if lo * g <= ch <= hi * g and cw <= g * (2.0 if loose else 1.8):
+        if cw < g * 0.3 and fill < 0.6:
+            return None
+        return "g"
+    if ch <= g * 0.45 and cw <= g * 0.45 and fill >= 0.4:
+        return "p"
+    if ch <= g * 0.25 and cw <= g * 1.5 and fill >= 0.5:
+        return "p"                      # подчёркивание, тире, «_» поля экрана
+    return None
+
+
+def glyph_mask(gray, box, core_only=False):
+    """Маска букв в рамке: только связные пятна размером со знак или точку.
+
+    Что стирать на рисунке. Раньше это был весь «текст» по Оцу, и в него
+    попадали светлые куски рисунка — инпейнтинг размазывал полпанели.
+    Обводка букв (тёмная вокруг светлых) захватывается расширением маски.
+    Возвращает (маска во весь лист, высота знака) или (None, 0)."""
+    h, w = gray.shape
+    x0, y0, x1, y1 = [int(v) for v in box]
+    x0, y0, x1, y1 = max(0, x0 - 4), max(0, y0 - 4), min(w, x1 + 4), min(h, y1 + 4)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None, 0
+    core = gray[y0:y1, x0:x1]
+    thr, light = text_threshold(core)
+    text = ((core > thr) if light else (core <= thr)).astype(np.uint8)
+    n, labels, st, _ = cv2.connectedComponentsWithStats(text, 8)
+    tall = [ch for _x, _y, cw, ch, _a in st[1:] if 4 <= ch < (y1 - y0) * 0.9 and cw < (x1 - x0) * 0.9]
+    if not tall:
+        return None, 0
+    g = float(np.percentile(tall, 75))
+    keep = np.zeros(n, bool)
+    for i, (_x, _y, cw, ch, a) in enumerate(st[1:], 1):
+        keep[i] = glyph_kind(cw, ch, a, g, loose=True) is not None
+    m = keep[labels].astype(np.uint8) * 255
+    if not m.any():
+        return None, 0
+    if core_only:
+        full = np.zeros((h, w), np.uint8)
+        full[y0:y1, x0:x1] = m
+        return full, g
+    k = max(2, int(round(g * 0.15)))
+    m = cv2.dilate(m, np.ones((2 * k + 1, 2 * k + 1), np.uint8))
+    full = np.zeros((h, w), np.uint8)
+    full[y0:y1, x0:x1] = m
+    return full, g
+
+
+def grow_box(gray, box, max_growth=6.0, n_chars=0):
+    """Рамка, дотянутая до всех букв той же надписи.
+
+    Рамку собирают из кандидатов программы, а они часто покрывают только
+    кусок текста: середину тёмного облачка, один слог на экране статуса,
+    «그래» без «…!». Стёртым остаётся только то, что в рамке, — остальное
+    торчит из-под перевода. Здесь от букв в рамке шагаем к соседним
+    знакам того же размера и той же полярности, пока они рядом.
+    """
+    h, w = gray.shape
+    x0, y0, x1, y1 = [int(v) for v in box]
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return box
+    thr, light = text_threshold(gray[y0:y1, x0:x1])
+    g0 = max(y1 - y0, 12)
+    wx0, wy0 = max(0, x0 - max(x1 - x0, 4 * g0)), max(0, y0 - 3 * g0)
+    wx1, wy1 = min(w, x1 + max(x1 - x0, 4 * g0)), min(h, y1 + 3 * g0)
+    win = gray[wy0:wy1, wx0:wx1]
+    text = (win > thr) if light else (win <= thr)
+    n, _, st, _ = cv2.connectedComponentsWithStats(text.astype(np.uint8), 8)
+    comps = [(cx + wx0, cy + wy0, cx + wx0 + cw, cy + wy0 + ch, a)
+             for cx, cy, cw, ch, a in st[1:]]
+    inside = [c for c in comps if overlap(c, (x0, y0, x1, y1)) > 0.5
+              and c[2] - c[0] < (wx1 - wx0) * 0.9 and c[3] - c[1] < (wy1 - wy0) * 0.9]
+    tall = [c[3] - c[1] for c in inside if c[3] - c[1] >= 4]
+    if not tall:
+        return box
+    g = float(np.percentile(tall, 75))           # высота знака
+    def kind(c):
+        return glyph_kind(c[2] - c[0], c[3] - c[1], c[4], g)
+    cur = [min(c[0] for c in inside), min(c[1] for c in inside),
+           max(c[2] for c in inside), max(c[3] for c in inside)]
+    cur = [min(cur[0], x0), min(cur[1], y0), max(cur[2], x1), max(cur[3], y1)]
+    pool = [(c, kind(c)) for c in comps]
+    pool = [(c, k) for c, k in pool if k]
+    changed = True
+    while changed:
+        changed = False
+        for c, k in pool:
+            if c[0] >= cur[0] and c[1] >= cur[1] and c[2] <= cur[2] and c[3] <= cur[3]:
+                continue
+            dx = max(cur[0] - c[2], c[0] - cur[2], 0)
+            dy = max(cur[1] - c[3], c[1] - cur[3], 0)
+            # Знак — сосед по строке или в следующей строке того же блока;
+            # точка и «!» — только хвостом строки, вплотную.
+            if k == "g" and ((dy == 0 and dx <= g * 1.0) or (dx == 0 and dy <= g * 0.8)) \
+                    or k == "p" and dy == 0 and dx <= g * 0.5:
+                cur = [min(cur[0], c[0]), min(cur[1], c[1]), max(cur[2], c[2]), max(cur[3], c[3])]
+                changed = True
+    # Сколько места занимает такой текст: по 2 площади знака на букву с
+    # запасом — рамка из одного слога вырастает до всей надписи, но не до
+    # соседней строки экрана.
+    area0 = float((x1 - x0) * (y1 - y0))
+    limit = max(area0 * max_growth, n_chars * g * g * 3.0)
+    if (cur[2] - cur[0]) * (cur[3] - cur[1]) > limit:
+        return box                               # растеклось по рисунку — не верим
+    return cur
+
+
 def bubble_at(gray, box, regions=None):
     """Облачко, в котором лежит рамка текста, или None (текст на рисунке)."""
     regions = regions if regions is not None else bubbles(gray)
@@ -422,22 +591,46 @@ def clean_free(rgb, box, inpaint):
     x0, y0, x1, y1 = max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
     crop = rgb[y0:y1, x0:x1]
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    full, g = glyph_mask(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), box)
+    # Текст как меньшинство по Оцу ловит и обломки букв на пёстром фоне,
+    # и светлые куски рисунка. Поэтому берём его только рядом с найденными
+    # знаками (на ползнака вокруг), а без знаков — как есть.
     _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # Текст — меньшинство пикселей рамки: светлый на тёмном или тёмный на светлом.
-    text = bw if (bw > 0).mean() < 0.5 else 255 - bw
-    text = cv2.dilate(text, np.ones((3, 3), np.uint8), iterations=2)
+    otsu = bw if (bw > 0).mean() < 0.5 else 255 - bw
+    otsu = cv2.dilate(otsu, np.ones((3, 3), np.uint8), iterations=2)
+    if full is not None:
+        glyphs = full[y0:y1, x0:x1]
+        k = max(3, int(g * 0.5))
+        near = cv2.dilate(glyphs, np.ones((2 * k + 1, 2 * k + 1), np.uint8))
+        text = cv2.bitwise_or(glyphs, cv2.bitwise_and(otsu, near))
+    else:
+        text = otsu
     bg = crop[text == 0]
     color = np.median(bg, axis=0) if len(bg) else np.array([255, 255, 255])
-    flat = bool(len(bg)) and float(bg.std(axis=0).mean()) < 18
+    # Ровный фон: почти все пиксели вокруг букв — одного цвета. Не разброс:
+    # пара игл свечения или угол панели в рамке раздувают его, хотя
+    # залить фон цветом всё равно правильно.
+    dev = np.abs(bg.astype(np.int16) - color.astype(np.int16)).max(axis=1) if len(bg) else None
+    flat = dev is not None and float((dev <= 24).mean()) >= 0.8
+    # Заливать плашку и прямоугольник можно только по-настоящему ровный
+    # фон: на текстуре (экран статуса) ровная заплатка видна издалека.
+    uniform = dev is not None and float((dev <= 10).mean()) >= 0.95
     out = rgb.copy()
     area_box = [x0, y0, x1, y1]
-    if flat:
+    if flat and not uniform:
+        mask = np.zeros((h, w), np.uint8)
+        mask[y0:y1, x0:x1] = text
+        out = inpaint(out, mask)
+    elif flat:
         plate = _plate(rgb, (x0, y0, x1, y1), color)
         if plate is not None:
             mask, area_box = plate
             out[mask > 0] = color.astype(np.uint8)
         else:
-            out[y0:y1, x0:x1][text > 0] = color.astype(np.uint8)
+            # Фон ровный, но плашки нет (вся панель такого цвета): заливаем
+            # прямоугольник текста целиком — бледные края букв и тонкие
+            # штрихи, не попавшие в маску, уходят вместе с буквами.
+            out[y0:y1, x0:x1] = color.astype(np.uint8)
     else:
         mask = np.zeros((h, w), np.uint8)
         mask[y0:y1, x0:x1] = text
@@ -660,6 +853,57 @@ def luminance(color):
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
+def text_style(rgb, gray, box):
+    """Как написан оригинал: {fill, stroke, g, box} или None.
+
+    fill — цвет букв, stroke — цвет обводки (None, если её нет), g — высота
+    знака, box — тесная рамка букв. Перевод пишется тем же цветом, той же
+    обводкой и того же размера: белые буквы с синей обводкой на экране
+    статуса остаются белыми с синей обводкой, а не чёрными."""
+    core, g = glyph_mask(gray, box, core_only=True)
+    if core is None or g < 4:
+        return None
+    ys, xs = np.nonzero(core)
+    tight = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+    inner = cv2.erode(core, np.ones((3, 3), np.uint8))
+    px = rgb[inner > 0] if inner.any() else rgb[core > 0]
+    # Высота знака — по строкам, а не по пятнам: корейский слог (и
+    # иероглиф) распадается на несколько пятен, каждое вдвое ниже знака.
+    rows = core[tight[1]:tight[3], tight[0]:tight[2]].any(axis=1)
+    runs, run = [], 0
+    for r in list(rows) + [False]:
+        if r:
+            run += 1
+        elif run:
+            runs.append(run)
+            run = 0
+    runs = [r for r in runs if r >= g * 0.5]
+    if runs:
+        g = min(float(np.median(runs)), g * 2.2)
+    # Цвет — по «телу» букв: сглаженный край темнее светлой буквы и
+    # светлее тёмной, медиана по всем пикселям даёт серый.
+    lum = px @ np.array([0.299, 0.587, 0.114])
+    fill0 = np.median(px, axis=0)
+    k = max(2, int(round(g * 0.15)))
+    near = cv2.dilate(core, np.ones((3, 3), np.uint8))
+    ring = cv2.subtract(cv2.dilate(core, np.ones((2 * k + 1, 2 * k + 1), np.uint8)), near)
+    far = cv2.subtract(cv2.dilate(core, np.ones((6 * k + 1, 6 * k + 1), np.uint8)),
+                       cv2.dilate(core, np.ones((4 * k + 1, 4 * k + 1), np.uint8)))
+    if not far.any():
+        return {"fill": fill0, "stroke": None, "g": g, "box": tight}
+    bg_c = np.median(rgb[far > 0], axis=0)
+    light = luminance(fill0) > luminance(bg_c)
+    body = px[lum >= np.median(lum)] if light else px[lum <= np.median(lum)]
+    fill = np.median(body, axis=0) if len(body) else fill0
+    if not ring.any():
+        return {"fill": fill, "stroke": None, "g": g, "box": tight, "bg": bg_c}
+    ring_c = np.median(rgb[ring > 0], axis=0)
+    # Обводка есть, если кольцо вокруг букв отличается и от букв, и от фона.
+    stroke = ring_c if (abs(luminance(ring_c) - luminance(fill)) > 40
+                        and np.abs(ring_c - bg_c).max() > 30) else None
+    return {"fill": fill, "stroke": stroke, "g": g, "box": tight, "bg": bg_c}
+
+
 class Typesetter(object):
     """Перевод одной страницы: стереть, вписать, собрать замечания."""
 
@@ -669,6 +913,7 @@ class Typesetter(object):
         self.min_size = min_size
         self.regular = Font(FONT_REGULAR if os.path.exists(FONT_REGULAR) else FONT_FALLBACK)
         self.loud = Font(FONT_LOUD if os.path.exists(FONT_LOUD) else FONT_FALLBACK)
+        self.sans = Font(FONT_SANS if os.path.exists(FONT_SANS) else FONT_FALLBACK)
 
     def page(self, rgb, items):
         """items: [{n, box, kind, loud, ru}] в пикселях страницы.
@@ -680,6 +925,8 @@ class Typesetter(object):
         regions = bubbles(gray)
         min_size = self.min_size or max(9, int(round(w / 95.0)))
         draws = []
+        orig = {it["n"]: [int(v) for v in it["box"]] for it in items}
+        others = list(orig.values())
         for it in items:
             ru = (it.get("ru") or "").strip()
             if not ru:
@@ -694,6 +941,13 @@ class Typesetter(object):
                     notes.append({"n": it["n"], "what": "звук: оригинал оставлен, перевод подписан рядом"})
                 continue
             reg = bubble_at(gray, box, regions)
+            style = None
+            if reg is None:
+                grown = grow_box(gray, box, n_chars=len("".join((it.get("src") or "").split())))
+                # Выросшая рамка не должна наезжать на соседнюю надпись: строки
+                # окна статуса стоят вплотную, и рамка одной съедает другую.
+                if not any(overlap(grown, o) > 0.2 for o in others if o is not orig[it["n"]]):
+                    box = grown
             if reg is not None:
                 out, bg = clean_bubble(out, reg)
                 inner = cv2.erode(reg.filled(), np.ones((3, 3), np.uint8))
@@ -702,6 +956,9 @@ class Typesetter(object):
                 glyph = reg.glyph_height()
                 stroke = 0
             else:
+                style = text_style(rgb, gray, box)
+                if not it.get("loud"):
+                    font = self.sans
                 out, bg, flat, abox = clean_free(out, box, self.inpaint)
                 if not flat:
                     notes.append({"n": it["n"], "what": "текст на рисунке: фон восстановлен инпейнтингом, проверь"})
@@ -713,25 +970,94 @@ class Typesetter(object):
             # Потолок кегля: чуть крупнее знака оригинала (русский текст
             # длиннее, но читаться должен не мельче) и не больше пятой части
             # облачка — иначе одно короткое слово раздуется на всё облачко.
+            dark_bg = luminance(bg) < 110
+            fill = (255, 255, 255) if dark_bg else (0, 0, 0)
+            stroke_fill = (0, 0, 0) if dark_bg else (255, 255, 255)
+            if style is not None:
+                glyph = style["g"]
+                # Цвет оригинала — если он читается на фоне; обводка — своя.
+                if abs(luminance(style["fill"]) - luminance(bg)) > 60 or style["stroke"] is not None:
+                    fill = tuple(int(v) for v in style["fill"])
+                if style["stroke"] is not None:
+                    stroke = max(1, int(round(glyph * 0.08)))
+                    stroke_fill = tuple(int(v) for v in style["stroke"])
+            # Список строк экрана (у соседней надписи тот же левый край) —
+            # по левому краю, как в оригинале, а не по центру рамки.
+            left = style is not None and kind == "sign" and any(
+                o is not orig[it["n"]] and abs(o[0] - orig[it["n"]][0]) <= max(8, glyph * 0.6)
+                for o in others)
+            if left:
+                size, lines, fits = self._left(ru, style, font, others, orig[it["n"]], w, min_size)
+                draws.append([font, size, lines, fill, stroke, stroke_fill, "la", style["g"]])
+                continue
+            # Потолок кегля: у облачка — чуть крупнее знака оригинала (русский
+            # текст длиннее, но читаться должен не мельче) и не больше пятой
+            # части облачка; у надписи — размер знака оригинала.
+            if style is not None:
+                # Строка надписи: место по высоте — полторы строки оригинала,
+                # иначе рамка в рост букв не пустит кегль оригинала.
+                ax, ay, aw, ah = cv2.boundingRect(area)
+                need = int(style["g"] * 1.6)
+                if ah < need:
+                    cy_ = ay + ah // 2
+                    area[max(0, cy_ - need // 2):min(h, cy_ + need // 2), ax:ax + aw] = 255
             bw_, bh_ = cv2.boundingRect(area)[2:]
             cap = int(min(bw_, bh_) * (0.2 if reg is not None else 0.8))
-            max_size = min(72, cap, max(int(glyph * 1.6), min_size * 2))
+            if style is not None:
+                cap = int(bw_ * 0.8)
+            grow_k = 1.6 if style is None else STYLE_SIZE
+            max_size = min(72, cap, max(int(glyph * grow_k), min_size * 2))
             max_size = max(max_size, min_size + 1)
             size, lines, fits = layout(ru, area > 0, font, max_size, min_size)
             if not fits:
                 notes.append({"n": it["n"], "what": "текст не влез — поставлен мелко, поправь вручную"})
-            dark_bg = luminance(bg) < 110
-            fill = (255, 255, 255) if dark_bg else (0, 0, 0)
-            stroke_fill = (0, 0, 0) if dark_bg else (255, 255, 255)
-            draws.append((font, size, lines, fill, stroke, stroke_fill))
+            draws.append([font, size, lines, fill, stroke, stroke_fill, "ma", None])
+        # Строки одного списка — одним кеглем: «Сила» не крупнее «Выносливости».
+        lefts = [d for d in draws if d[6] == "la"]
+        if lefts:
+            # Кегль — по медиане знака списка; строка, которой тесно, тянет
+            # общий кегль вниз, но не ниже трёх четвертей.
+            target = int(round(float(np.median([d[7] for d in lefts])) * STYLE_SIZE))
+            size = max(min_size, min([target] + [max(d[1], int(target * 0.75)) for d in lefts]))
+            for d in lefts:
+                # Строка остаётся на своей средней линии.
+                d[2] = [(x, int(top + (d[1] - size) * 0.5), ln) for x, top, ln in d[2]]
+                d[1] = size
+                if d[4]:
+                    d[4] = max(1, int(round(size * 0.08)))
         img = Image.fromarray(out)
-        d = ImageDraw.Draw(img)
-        for font, size, lines, fill, stroke, stroke_fill in draws:
+        dr = ImageDraw.Draw(img)
+        for font, size, lines, fill, stroke, stroke_fill, anchor, _g in draws:
             f = font.at(size)
             for cx, top, line in lines:
-                d.text((cx, top), line, font=f, fill=fill, anchor="ma",
-                       stroke_width=stroke, stroke_fill=stroke_fill)
+                dr.text((cx, top), line, font=f, fill=fill, anchor=anchor,
+                        stroke_width=stroke, stroke_fill=stroke_fill)
         return np.array(img), notes
+
+    def _left(self, ru, style, font, others, own, w, min_size):
+        """Строка экрана по левому краю: с того же места, высотой знака
+        оригинала. Ширина — до следующей надписи в этой строке или до края."""
+        x0, y0, x1, y1 = style["box"]
+        g = style["g"]
+        right = w - max(4, int(g * 0.5))
+        for o in others:
+            if o is own:
+                continue
+            same_row = min(o[3], y1) - max(o[1], y0) > 0
+            if same_row and o[0] > x1:
+                right = min(right, o[0] - int(g * 0.4))
+        room = max(10, right - x0)
+        size = max(min_size, int(round(g * STYLE_SIZE)))
+        while size > min_size and font.width(ru, size) > room:
+            size -= 1
+        asc, desc = font.at(size).getmetrics()
+        cy = (y0 + y1) / 2.0
+        if font.width(ru, size) <= room:
+            return size, [(x0, int(cy - (asc + desc) / 2.0), ru)], True
+        lines = wrap(ru.split(), [room] * 6, font, size) or [ru]
+        lh = int(round(size * 1.1))
+        top = int(cy - lh * len(lines) / 2.0)
+        return size, [(x0, top + k * lh, ln) for k, ln in enumerate(lines)], False
 
     def _sfx_note(self, rgb, box, ru, font, min_size):
         """Подпись перевода звука под ним (или над, если снизу нет места)."""
@@ -741,7 +1067,7 @@ class Typesetter(object):
         cx = (x0 + x1) / 2.0
         top = y1 + 4 if y1 + size * 1.5 < h else max(0, y0 - int(size * 1.4))
         cx = min(max(cx, font.width(ru, size) / 2 + 2), w - font.width(ru, size) / 2 - 2)
-        return (font, size, [(cx, top, ru)], (0, 0, 0), max(2, size // 6), (255, 255, 255))
+        return [font, size, [(cx, top, ru)], (0, 0, 0), max(2, size // 6), (255, 255, 255), "ma", None]
 
 
 def merge_boxes(boxes):
