@@ -378,8 +378,22 @@ def inpainter(kind="auto"):
                 _LAMA = SimpleLama()
 
             def lama(rgb, mask):
-                out = _LAMA(Image.fromarray(rgb), Image.fromarray(mask).convert("L"))
-                out = np.array(out.convert("RGB"))[:rgb.shape[0], :rgb.shape[1]]
+                # Только кусок вокруг маски с запасом на контекст: лист
+                # вебтуна целиком — это гигабайт памяти и минуты на
+                # процессоре, а кусок вокруг надписи — секунды.
+                ys, xs = np.nonzero(mask)
+                if not len(xs):
+                    return rgb
+                h, w = mask.shape
+                m = max(32, int(0.5 * max(xs.max() - xs.min(), ys.max() - ys.min())))
+                x0, y0 = max(0, xs.min() - m), max(0, ys.min() - m)
+                x1, y1 = min(w, xs.max() + m + 1), min(h, ys.max() + m + 1)
+                crop, cmask = rgb[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+                res = _LAMA(Image.fromarray(crop), Image.fromarray(cmask).convert("L"))
+                res = np.array(res.convert("RGB"))[:crop.shape[0], :crop.shape[1]]
+                out = rgb.copy()
+                sel = cmask > 0
+                out[y0:y1, x0:x1][sel] = res[sel]   # вне маски — пиксели оригинала
                 return out
             return lama
         except Exception:               # пакет не стоит или не поднялся
