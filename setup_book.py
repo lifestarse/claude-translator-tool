@@ -31,6 +31,10 @@ glossmap/glossmapcheck читают секцию BOOK.md сами.
 до записи первого файла. Обновил шаблоны в уже проштампованной копии —
 повтори --apply: он доделает то, что осталось.
 
+Правила под язык оригинала (кальки, обращения, междометия) — не блоки, а файлы
+language/<код>.md: --apply вклеивает файл в раздел 6а translator.md (lang.py,
+sync_language_block). Нет файла для языка — предупреждение, см. language/README.md.
+
 После штамповки (и при пробном прогоне) скрипт ищет остатки прошлой книги —
 OLD_BOOK_MARKERS — и печатает каждое место: шаблоны инструмента писались под
 неё, и не всё в них было плейсхолдером.
@@ -45,7 +49,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-from lang import LANG  # noqa: E402
+from lang import LANG, language_warning, sync_language_block  # noqa: E402
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -257,6 +261,16 @@ def main():
             for k, v in values.items():
                 t = t.replace(k, v)
             io.open(path, "w", encoding="utf-8", newline="\n").write(t)
+    # Правила языка оригинала (language/<код>.md) -> раздел 6а translator.md.
+    # Блок обновляется при каждом --apply, в том числе на проштампованной копии.
+    if args.apply:
+        changed, missing = sync_language_block()
+        print("Правила языка оригинала: %s" % (", ".join(changed) if changed else "без изменений"))
+    else:
+        from lang import missing_language_files
+        missing = missing_language_files()
+    for code in missing:
+        print("\n" + language_warning(code))
     if not total:
         print("Плейсхолдеров не осталось — уже проштамповано.")
     else:
