@@ -45,7 +45,7 @@ import time
 import finalize
 import glossary_audit
 import llm
-from lang import IS_MANGA
+from lang import IS_MANGA, language_file, language_codes, language_warning, sync_language_block
 from tools import merge_broken_paragraphs as merger
 from common import (
     RU_DIR,
@@ -421,6 +421,24 @@ INLINE_ORDER = """
 """
 INLINE_REPORT_RE = re.compile(r"^(\d{4}) ok \| абзацев \d+ \| новые термины: \S.*$")
 INLINE_MARK_RE = re.compile(r"^\[\d+\]")
+
+
+def refresh_translator_prompt(inline, announce=False):
+    """Вклеить language/<код>.md в translator.md (и пересобрать inline-промпт).
+
+    Зовётся при старте и перед каждой главой: правка файла языка доходит до
+    переводчика без перезапуска прогона. Файл пишется, только если блок
+    изменился. announce — напечатать предупреждение о языке без таблицы калек."""
+    changed, missing = sync_language_block()
+    if changed:
+        log("    промпт переводчика: правила языка оригинала обновлены из language/")
+    if announce:
+        for code in missing:
+            log("!" * 62)
+            log(language_warning(code))
+            log("!" * 62)
+    if inline:
+        ensure_inline_agent()
 
 
 def ensure_inline_agent():
@@ -981,6 +999,7 @@ def stuck_fingerprint(idx):
         os.path.join(ROOT, "finalize.py"),
         os.path.join(ROOT, "build_batches.py"),
         os.path.join(ROOT, "lang.py"),
+    ] + [language_file(c) for c in language_codes()] + [
         os.path.join(FIXES_DIR, "stuck_%04d.json" % idx),
         os.path.join(FIXES_DIR, "retry_%04d" % idx),
     ]
@@ -1260,8 +1279,7 @@ def main():
 
     log("=" * 62)
     log("Последовательный прогон: %d глав, с %d по %d" % (len(queue), queue[0], queue[-1]))
-    if args.inline:
-        ensure_inline_agent()
+    refresh_translator_prompt(args.inline, announce=True)
     log("Агент: %s (%s%s). Лимиты пережидаются, работа не теряется."
         % (INLINE_AGENT + ", один запрос на главу" if args.inline else "translator",
            args.model, ", effort %s" % args.effort if args.effort else ""))
@@ -1337,6 +1355,7 @@ def main():
                 # этой точки, попытка уже не увидит, и ожидание должно на это
                 # проснуться.
                 fp_attempt = stuck_fingerprint(idx)
+                refresh_translator_prompt(args.inline)
                 run_py("build_batches.py", "--only", str(idx), allow_fail=True)
 
                 if args.inline:

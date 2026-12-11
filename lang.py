@@ -13,6 +13,7 @@
 
     python lang.py              показать действующий профиль
     python lang.py --measure    замерить коэффициент объёма на готовых главах
+    python lang.py --sync       вклеить language/<код>.md в промпт переводчика
 
 ВАЖНО про нормы объёма. Откалибрована на живом корпусе только китайская
 (2.0–4.5). Остальные — оценки с запасом. Переведи десяток глав, запусти
@@ -547,6 +548,102 @@ def load():
 
 LANG = load()
 
+
+# ---------------------------------------------------------------------------
+# Правила под язык оригинала: language/<код>.md -> блок в промпте переводчика
+# ---------------------------------------------------------------------------
+# Общие правила перевода — в .claude/agents/translator.md, языковые (кальки,
+# обращения, междометия, типографика) — в language/<код>.md. Файл языка
+# вклеивается в translator.md между маркерами SRCLANG_BEGIN/SRCLANG_END:
+# autorun.py делает это при старте и перед каждой главой, setup_book.py — при
+# штамповке, вручную — `python lang.py --sync`. Подробности: language/README.md.
+
+LANGUAGE_DIR = os.path.join(ROOT, "language")
+LANGUAGE_AGENTS = ("translator",)
+# Маркеры не должны начинаться с «<!-- lang»: так setup_book.py размечает
+# языковые блоки шаблонов и счёл бы их опечаткой.
+SRCLANG_BEGIN = "<!-- srclang:begin"
+SRCLANG_END = "<!-- srclang:end -->"
+
+
+def _relay_code():
+    """Язык первоисточника, если книга переводится с перевода (BOOK.md), иначе ''."""
+    v = (os.environ.get("TRANSLATOR_RELAY_LANG") or _book_field("Язык первоисточника")).strip().lower()
+    m = re.match(r"([a-z]{2})\b", v)
+    return m.group(1) if m and m.group(1) != LANG.code else ""
+
+
+RELAY = _relay_code()
+
+
+def language_codes():
+    """Коды, чьи файлы идут в промпт: язык оригинала, затем первоисточник."""
+    return [LANG.code] + ([RELAY] if RELAY else [])
+
+
+def language_name(code):
+    return PROFILES[code].name if code in PROFILES else "язык «%s»" % code
+
+
+def language_file(code):
+    return os.path.join(LANGUAGE_DIR, code + ".md")
+
+
+def missing_language_files():
+    return [c for c in language_codes() if not os.path.exists(language_file(c))]
+
+
+def language_warning(code):
+    return ("ВНИМАНИЕ: нет таблицы калек для языка «%s» (%s): создай language/%s.md — "
+            "образец и порядок в language/README.md. Пока переводчик работает только "
+            "по общим правилам translator.md." % (code, language_name(code), code))
+
+
+def language_rules():
+    """Текст для блока в промпте: файлы языков без HTML-комментариев."""
+    parts = []
+    for code in language_codes():
+        path = language_file(code)
+        if code == RELAY:
+            parts.append("Исходник — %s перевод, первоисточник написан на другом языке (%s). "
+                         "Его кальки проступают и через перевод:"
+                         % (LANG.name, language_name(code)))
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                text = re.sub(r"<!--.*?-->[ \t]*\n?", "", f.read(), flags=re.S).strip()
+            if text:
+                parts.append(text)
+                continue
+        parts.append("(Для языка «%s» (%s) таблицы калек нет — действуют только общие "
+                     "правила выше.)" % (code, language_name(code)))
+    return "\n\n".join(parts)
+
+
+def sync_language_block(agents=LANGUAGE_AGENTS):
+    """Обновить блок правил языка в промптах агентов. -> (изменённые файлы, коды без файла).
+
+    Пишет файл, только если блок изменился. Агент без маркеров — SystemExit:
+    молча оставить переводчика без правил языка нельзя."""
+    rules = language_rules()
+    changed = []
+    for name in agents:
+        path = os.path.join(ROOT, ".claude", "agents", name + ".md")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        a = text.find(SRCLANG_BEGIN)
+        b = text.find(SRCLANG_END, a + 1) if a >= 0 else -1
+        if a < 0 or b < 0:
+            raise SystemExit("В .claude/agents/%s.md нет блока %s … %s — правила языка "
+                             "оригинала вклеить некуда (см. language/README.md)."
+                             % (name, SRCLANG_BEGIN, SRCLANG_END))
+        a = text.index("\n", a) + 1
+        new = text[:a] + rules + "\n" + text[b:]
+        if new != text:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new)
+            changed.append(os.path.relpath(path, ROOT))
+    return changed, missing_language_files()
+
 # Формат тайтла: новелла (текст) или манга (страницы-картинки, manga.py).
 # У манги абзац = облачко, поэтому всё, что склеивает или дробит абзацы
 # (склейка разрезанных фраз, оформление реплик), для неё выключено:
@@ -591,6 +688,12 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     if "--measure" in sys.argv[1:]:
         return _measure()
+    if "--sync" in sys.argv[1:]:
+        changed, missing = sync_language_block()
+        print("Правила языка в промпте: %s" % (", ".join(changed) if changed else "без изменений"))
+        for code in missing:
+            print(language_warning(code))
+        return
     if any(a in ("-h", "--help") for a in sys.argv[1:]):
         print(__doc__)
         return
@@ -610,6 +713,13 @@ def main():
               "формах будут находиться точнее)" % p.morph.wanted)
     else:
         print("Морфология     : этому языку не нужна или лёгкой библиотеки нет")
+    for code in language_codes():
+        have = os.path.exists(language_file(code))
+        print("Правила языка  : %s%s" % (
+            "language/%s.md" % code if have else "нет language/%s.md" % code,
+            " (первоисточник)" if code == RELAY else ""))
+    for code in missing_language_files():
+        print(language_warning(code))
     print("Доступные коды : %s" % " ".join(sorted(PROFILES)))
 
 
